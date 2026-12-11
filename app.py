@@ -1260,6 +1260,9 @@ NAV_ICONS = {
     "update": "🔄",
     "history": "🗂",
     "settings": "⚙",
+    "team": "👤",
+    "orders": "📋",
+    "payments": "💳",
 }
 NAV_ARROW_OPEN = "▼"
 NAV_ARROW_CLOSED = "►"
@@ -5932,6 +5935,492 @@ def transcribe_with_groq(audio_path, api_key, log) -> tuple:
                 pass
 
 
+# ── Команда: сервер заказов и оплат (вход по логину и паролю) ────────────────────────────────
+# Записи команды (заказы, оплаты, люди) живут только на сервере команды; в программе и в git их нет.
+# Адрес сервера и токен сессии — в APP_DATA_DIR/team.json (права 0600). Пароль не сохраняется нигде:
+# он уходит на сервер один раз при входе (только HTTPS), сервер хранит лишь хеш argon2id.
+TEAM_STATE_FILE = "team.json"
+TEAM_TIMEOUT = (6, 20)                 # (соединение, ответ), секунды
+TEAM_GET_RETRIES = 2                   # повторы чтения при обрыве сети или 5xx (запись не повторяем)
+TEAM_RETRY_PAUSE_SEC = 1.5
+TEAM_LOCAL_HOSTS = ("localhost", "127.0.0.1", "::1")   # для проверки сервера на своём компьютере
+TEAM_PASSWORD_MIN_LEN = 10
+TEAM_POLL_SEC = 15                     # как часто спрашивать «что-то поменялось?» (SPEC: не позже 20 с)
+TEAM_FOCUS_POLL_MIN_SEC = 3            # проверка при возврате в окно — не чаще раза в 3 с
+
+
+class TeamError(Exception):
+    """Ошибка сервера команды: code — машинный код, str(e) — текст для человека (без секретов)."""
+
+    def __init__(self, message, code="error", status=0):
+        super().__init__(message)
+        self.code, self.status = code, status
+
+
+def normalize_team_url(text):
+    """Адрес сервера команды → «https://host[:port][/path]» без «/» в конце.
+    Без схемы — https. http:// разрешён только для localhost (проверка на своём компьютере)."""
+    from urllib.parse import urlsplit
+    text = (text or "").strip()
+    if not text:
+        return ""
+    if "://" not in text:
+        text = "https://" + text
+    parts = urlsplit(text)
+    host = (parts.hostname or "").lower()
+    if parts.scheme not in ("https", "http") or not host or parts.query or parts.fragment or "@" in parts.netloc:
+        raise ValueError("Неверный адрес сервера. Пример: team.example.com")
+    if parts.scheme == "http" and host not in TEAM_LOCAL_HOSTS:
+        raise ValueError("Нужен адрес с https:// — по http пароль ушёл бы по сети открытым текстом.")
+    return f"{parts.scheme}://{parts.netloc}{parts.path.rstrip('/')}"
+
+
+def team_state_path():
+    return os.path.join(APP_DATA_DIR, TEAM_STATE_FILE)
+
+
+def load_team_state():
+    """{"server_url", "token", "user", "ca_file"}; битый или отсутствующий файл — пустое состояние."""
+    try:
+        with open(team_state_path(), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_team_state(data):
+    os.makedirs(APP_DATA_DIR, exist_ok=True)
+    secure_path(APP_DATA_DIR, is_dir=True)
+    path = team_state_path()
+    tmp = path + ".tmp"
+    with open_private(tmp) as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+    secure_path(path)
+
+
+def team_device_name():
+    return f"SheqelMotion · {platform.system() or 'ПК'}"
+
+
+class TeamClient:
+    """HTTP-клиент сервера команды. Методы вызываются из фоновых потоков и бросают TeamError."""
+
+    def __init__(self, server_url, token="", ca_file=""):
+        self.server_url = normalize_team_url(server_url)
+        self.token = token or ""
+        # ca_file — свой сертификат сервера (если домена нет и сертификат не публичный): доверяем только ему.
+        self.verify = ca_file if ca_file and os.path.isfile(ca_file) else True
+
+    def request(self, method, path, body=None, auth=True):
+        if not self.server_url:
+            raise TeamError("Адрес сервера команды не задан (Настройки → Команда).", "no_server")
+        headers = {"Accept": "application/json"}
+        if auth:
+            if not self.token:
+                raise TeamError("Нужно войти.", "auth", 401)
+            headers["Authorization"] = f"Bearer {self.token}"
+        attempts = 1 + (TEAM_GET_RETRIES if method == "GET" else 0)
+        last = None
+        for attempt in range(attempts):
+            if attempt:
+                time.sleep(TEAM_RETRY_PAUSE_SEC * attempt)
+            try:
+                res = requests.request(method, self.server_url + path, json=body, headers=headers,
+                                       timeout=TEAM_TIMEOUT, verify=self.verify, allow_redirects=False)
+            except requests.exceptions.SSLError:
+                raise TeamError("Не удалось проверить защищённое соединение с сервером команды "
+                                "(сертификат). Проверь адрес в Настройках.", "tls")
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+                last = TeamError("Нет связи с сервером команды. Проверь интернет и адрес сервера.", "network")
+                last.__cause__ = e
+                continue
+            if res.status_code >= 500 and attempt + 1 < attempts:
+                last = None
+                continue
+            return self._parse(res)
+        raise last or TeamError("Сервер команды не отвечает. Попробуй позже.", "server", 503)
+
+    @staticmethod
+    def _parse(res):
+        try:
+            data = res.json()
+        except ValueError:
+            data = None
+        if 200 <= res.status_code < 300 and isinstance(data, dict):
+            return data
+        if isinstance(data, dict) and data.get("message"):
+            raise TeamError(str(data["message"])[:300], str(data.get("error") or "error"), res.status_code)
+        if 300 <= res.status_code < 400:
+            raise TeamError("Сервер команды перенаправляет запрос — проверь адрес (нужен https://).",
+                            "redirect", res.status_code)
+        if res.status_code >= 500:
+            raise TeamError("Сервер команды не отвечает. Попробуй позже.", "server", res.status_code)
+        raise TeamError(f"Сервер команды ответил неожиданно (код {res.status_code}). Проверь адрес.",
+                        "unexpected", res.status_code)
+
+    # ── Вход и аккаунты ──
+    def login(self, login, password):
+        data = self.request("POST", "/api/auth/login",
+                            {"login": login, "password": password, "device": team_device_name()}, auth=False)
+        token = data.get("token")
+        if not isinstance(token, str) or not token or not isinstance(data.get("user"), dict):
+            raise TeamError("Сервер команды ответил неожиданно. Проверь адрес.", "unexpected")
+        self.token = token
+        return data["user"]
+
+    def change_password(self, current, new):
+        return self.request("POST", "/api/auth/change-password",
+                            {"current_password": current, "new_password": new}).get("user")
+
+    def logout(self, everywhere=False):
+        return self.request("POST", "/api/auth/logout-all" if everywhere else "/api/auth/logout")
+
+    def me(self):
+        return self.request("GET", "/api/me").get("user")
+
+    def users(self):
+        return self.request("GET", "/api/users").get("users") or []
+
+    def create_user(self, name, login):
+        return self.request("POST", "/api/users", {"name": name, "login": login})
+
+    def reset_password(self, user_id):
+        return self.request("POST", f"/api/users/{user_id}/reset-password").get("temp_password")
+
+    def set_archived(self, user_id, archived):
+        return self.request("POST", f"/api/users/{user_id}/{'archive' if archived else 'restore'}")
+
+    # ── Трекер заказов ──
+    def rev(self):
+        return self.request("GET", "/api/rev").get("rev")
+
+    def tracker(self):
+        return self.request("GET", "/api/tracker")
+
+    def add_client(self, name):
+        return self.request("POST", "/api/clients", {"name": name}).get("client")
+
+    def create_order(self, client_id, count, assignee_id, due_date=None, note=""):
+        return self.request("POST", "/api/orders", {"client_id": client_id, "count": count,
+                                                    "assignee_id": assignee_id, "due_date": due_date,
+                                                    "note": note}).get("order")
+
+    def update_order(self, order_id, **fields):
+        return self.request("PATCH", f"/api/orders/{order_id}", fields).get("order")
+
+    def set_order_deleted(self, order_id, deleted):
+        return self.request("POST", f"/api/orders/{order_id}/{'delete' if deleted else 'restore'}").get("order")
+
+    def deliver(self, order_id, count=1):
+        return self.request("POST", f"/api/orders/{order_id}/deliveries", {"count": count})
+
+    def undo_delivery(self, delivery_id):
+        return self.request("POST", f"/api/deliveries/{delivery_id}/undo")
+
+    # ── Оплаты ──
+    def payments(self):
+        return self.request("GET", "/api/payments")
+
+    def add_service(self, name):
+        return self.request("POST", "/api/services", {"name": name}).get("service")
+
+    def create_payment(self, **fields):
+        return self.request("POST", "/api/payments", fields).get("payment")
+
+    def update_payment(self, payment_id, **fields):
+        return self.request("PATCH", f"/api/payments/{payment_id}", fields).get("payment")
+
+    def set_payment_deleted(self, payment_id, deleted):
+        return self.request("POST", f"/api/payments/{payment_id}/{'delete' if deleted else 'restore'}").get("payment")
+
+
+def team_password_problem(password, login):
+    """Та же проверка, что на сервере, — чтобы подсказать до отправки."""
+    if len(password or "") < TEAM_PASSWORD_MIN_LEN:
+        return f"Пароль должен быть не короче {TEAM_PASSWORD_MIN_LEN} символов."
+    if (password or "").strip().lower() == (login or "").strip().lower():
+        return "Пароль не должен совпадать с логином."
+    return None
+
+
+# ── Команда: расчёты экрана «К сдаче» (без Tk — проверяются тестами) ─────────────────────────
+TEAM_MONTHS_GEN = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября",
+                   "октября", "ноября", "декабря")
+TEAM_MONTHS_SHORT = ("янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек")
+TEAM_WEEKDAYS = ("Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье")
+# Уровни срочности (SPEC.md, раздел 3): фон и текст метки срока, рамка карточки, полоска прогресса.
+TEAM_URGENCY_STYLE = {
+    3: {"bg": "#4A1F1A", "fg": "#FF9A8A", "border": "#6B2A22", "bar": "#FF7A5C"},
+    2: {"bg": "#3A2318", "fg": "#FFB394", "border": "#5A3420", "bar": "#FF9A50"},
+    1: {"bg": "#3A3018", "fg": "#F2C94C", "border": "#2A2E37", "bar": "#4A66F5"},
+    0: {"bg": "#262A33", "fg": "#D4D7DD", "border": "#2A2E37", "bar": "#4A66F5"},
+    -1: {"bg": "#262A33", "fg": "#A6A8B0", "border": "#2A2E37", "bar": "#4A66F5"},
+}
+TEAM_AVATAR_TINTS = ("#7FE0B5", "#FFB394", "#B4C3FF", "#E0C3FF", "#F2C94C", "#8FD3FF")
+TEAM_SUCCESS = "#3DDC97"
+TEAM_ACCENT = "#4A66F5"
+TEAM_ACCENT_HOVER = "#5C76F7"
+TEAM_UNDO_SEC = 5
+TEAM_FINISHED_SHOWN = 3
+
+
+def _team_date(s):
+    import datetime as _dt
+    try:
+        return _dt.date.fromisoformat(str(s)[:10])
+    except (TypeError, ValueError):
+        return None
+
+
+def team_urgency(due, today):
+    """3 — просрочено, 2 — сегодня, 1 — завтра, 0 — позже, −1 — без срока."""
+    d, t = _team_date(due), _team_date(today)
+    if d is None or t is None:
+        return -1
+    delta = (d - t).days
+    return 3 if delta < 0 else 2 if delta == 0 else 1 if delta == 1 else 0
+
+
+def team_short_date(s):
+    d = _team_date(s)
+    return f"{d.day} {TEAM_MONTHS_SHORT[d.month - 1]}" if d else ""
+
+
+def team_long_date(s):
+    d = _team_date(s)
+    return f"{d.day} {TEAM_MONTHS_GEN[d.month - 1]}" if d else ""
+
+
+def team_header_date(today):
+    d = _team_date(today)
+    return f"{TEAM_WEEKDAYS[d.weekday()]}, {d.day} {TEAM_MONTHS_GEN[d.month - 1]}" if d else ""
+
+
+def team_due_label(due, today):
+    level = team_urgency(due, today)
+    return {3: f"просрочено · {team_short_date(due)}", 2: "сегодня", 1: "завтра",
+            0: f"до {team_short_date(due)}", -1: "без срока"}[level]
+
+
+def team_initials(name):
+    parts = [p for p in str(name or "").replace("«", " ").replace("»", " ").split() if p]
+    if not parts:
+        return "?"
+    if len(parts) == 1:
+        return parts[0][:2].upper() if parts[0].isupper() and len(parts[0]) > 1 else parts[0][0].upper()
+    return (parts[0][0] + parts[1][0]).upper()
+
+
+def team_tint(key):
+    return TEAM_AVATAR_TINTS[sum(map(ord, str(key or ""))) % len(TEAM_AVATAR_TINTS)]
+
+
+def team_sort_key(order, today):
+    """Срочность (сначала горящие), затем срок (раньше — выше, без срока — в конце), затем дата создания."""
+    due = order.get("due_date") or "9999-12-31"
+    return (-team_urgency(order.get("due_date"), today), due, order.get("created_at") or 0)
+
+
+def team_who(name, assignee_id, me_id):
+    return "Ты" if assignee_id and assignee_id == me_id else (name or "—")
+
+
+def team_plural(n, one, few, many):
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return few
+    return many
+
+
+def team_tracker_view(snap, me_id, mine):
+    """Всё, что рисует экран «К сдаче», из сводки сервера. mine — фильтр «Мои»."""
+    today = snap.get("today") or ""
+    orders = [o for o in snap.get("orders") or [] if isinstance(o, dict)]
+    open_all = [o for o in orders if o.get("status") == "open"]
+    open_mine = [o for o in open_all if o.get("assignee_id") == me_id]
+    shown = sorted(open_mine if mine else open_all, key=lambda o: team_sort_key(o, today))
+
+    def left(o):
+        return max(0, int(o.get("count") or 0) - int(o.get("delivered") or 0))
+
+    rows = []
+    for o in shown:
+        level = team_urgency(o.get("due_date"), today)
+        who = team_who(o.get("assignee_name"), o.get("assignee_id"), me_id)
+        count = int(o.get("count") or 0)
+        rows.append({
+            "id": o["id"], "order": o, "client": o.get("client_name") or "—",
+            "ini": team_initials(o.get("client_name")), "tint": team_tint(o.get("client_id")),
+            "meta": f"{count} видео · " + ("делаешь ты" if who == "Ты" else f"делает {who}"),
+            "due": team_due_label(o.get("due_date"), today), "level": level, "style": TEAM_URGENCY_STYLE[level],
+            "done": int(o.get("delivered") or 0), "count": count,
+            "progress": min(1.0, (o.get("delivered") or 0) / count) if count else 0.0,
+            "note": o.get("note") or "",
+        })
+    by_client = {}
+    for o in open_all:
+        c = by_client.setdefault(o.get("client_id"), {"name": o.get("client_name") or "—", "ordered": 0, "done": 0})
+        c["ordered"] += int(o.get("count") or 0)
+        c["done"] += int(o.get("delivered") or 0)
+    clients = sorted(({**c, "left": c["ordered"] - c["done"]} for c in by_client.values()),
+                     key=lambda c: (-c["left"], c["name"].lower()))
+    finished = sorted((o for o in orders if o.get("status") == "done"),
+                      key=lambda o: o.get("closed_at") or 0, reverse=True)
+    finished_rows = []
+    for o in finished:
+        closed = o.get("closed_date")
+        when = "сегодня" if closed == today else team_short_date(closed)
+        finished_rows.append(f"{o.get('client_name') or '—'} · {int(o.get('count') or 0)} видео · "
+                             f"{team_who(o.get('assignee_name'), o.get('assignee_id'), me_id)} · сдано {when}")
+    return {
+        "header": team_header_date(today),
+        "left": sum(left(o) for o in shown),
+        "hot": sum(left(o) for o in shown if team_urgency(o.get("due_date"), today) >= 2),
+        "today": int(snap.get("delivered_today") or 0),
+        "mine_count": len(open_mine), "all_count": len(open_all),
+        "rows": rows, "empty": not rows, "clients": clients,
+        "finished": finished_rows, "finished_orders": finished,
+        "done_count": int(snap.get("done_total") or len(finished_rows)),
+    }
+
+
+def team_apply_delivery(snap, order_id, count=1):
+    """Сразу показать «+1» до ответа сервера. Возвращает копию сводки."""
+    snap = copy.deepcopy(snap)
+    for o in snap.get("orders") or []:
+        if o.get("id") == order_id:
+            o["delivered"] = int(o.get("delivered") or 0) + count
+            if o["delivered"] >= int(o.get("count") or 0):
+                o["status"] = "done"
+                o["closed_at"] = int(time.time())
+                o["closed_date"] = snap.get("today")
+                snap["done_total"] = int(snap.get("done_total") or 0) + 1
+    snap["delivered_today"] = int(snap.get("delivered_today") or 0) + count
+    return snap
+
+
+def team_order_summary(client, count, assignee, me_id, due):
+    """Строка-итог «Новый заказ»: «Дима · 6 видео · делает Андрей · до 12 декабря»."""
+    who = assignee.get("name") if assignee else "—"
+    who = "делаешь ты" if assignee and assignee.get("id") == me_id else f"делает {who}"
+    due_text = f"до {team_long_date(due)}" if due else "без срока"
+    return f"{client or '—'} · {count} видео · {who} · {due_text}"
+
+
+# ── Команда: расчёты вкладки «Оплаты» (как в текущем виджете; только доллары) ───────────────
+TEAM_MONTHS_NOM = ("январь", "февраль", "март", "апрель", "май", "июнь", "июль", "август", "сентябрь",
+                   "октябрь", "ноябрь", "декабрь")
+TEAM_WARN_BG = "#3A3018"
+TEAM_WARN_FG = "#F2C94C"
+
+
+def team_money(amount):
+    """$22 · $19.99 · $1 234.50 (неразрывный пробел между тысячами)."""
+    a = float(amount or 0)
+    text = f"{a:,.2f}".replace(",", " ")
+    if text.endswith(".00"):
+        text = text[:-3]
+    return "$" + text
+
+
+def team_month_title(ym, this_ym):
+    """«Декабрь», для другого года — «Декабрь 2025»."""
+    y, m = int(ym[:4]), int(ym[5:7])
+    title = TEAM_MONTHS_NOM[m - 1].capitalize()
+    return title if ym[:4] == this_ym[:4] else f"{title} {y}"
+
+
+def team_shift_month(ym, k):
+    y, m = int(ym[:4]), int(ym[5:7]) + k
+    y, m = y + (m - 1) // 12, (m - 1) % 12 + 1
+    return f"{y:04d}-{m:02d}"
+
+
+def team_days_to(d, today):
+    a, b = _team_date(d), _team_date(today)
+    return (a - b).days if a and b else 0
+
+
+def team_payments_month(snap, ym, today):
+    """Данные выбранного месяца: оплаченные (дата в месяце), ожидаемые (срок в месяце; в текущем месяце —
+    ещё и просроченные из прошлых), итоги, строки сервисов и история по дням."""
+    this_ym = (today or "")[:7]
+    pays = [p for p in snap.get("payments") or [] if isinstance(p, dict)]
+    paid = [p for p in pays if p.get("status") != "pending" and (p.get("date") or "")[:7] == ym]
+    pend = [p for p in pays if p.get("status") == "pending" and ((p.get("date") or "")[:7] == ym or
+                                                                 (ym == this_ym and (p.get("date") or "") < ym))]
+    amount = lambda lst: round(sum(float(p.get("amount") or 0) for p in lst), 2)
+    services = {s["id"]: s for s in snap.get("services") or [] if isinstance(s, dict) and s.get("id")}
+    ids = [i for i, s in services.items() if not s.get("archived")]
+    for p in paid + pend:
+        if p.get("service_id") not in ids:
+            ids.append(p.get("service_id"))
+    rows = []
+    for sid in ids:
+        sp = [p for p in paid if p.get("service_id") == sid]
+        pp = [p for p in pend if p.get("service_id") == sid]
+        ref = (sp or pp or [{}])[0]
+        name = (services.get(sid) or {}).get("name") or ref.get("service_name") or "Сервис удалён"
+        payers = []
+        for p in sp:
+            if p.get("member_name") and p["member_name"] not in payers:
+                payers.append(p["member_name"])
+        rows.append({
+            "id": sid, "name": name, "paid": sp, "pend": pp, "sum": amount(sp),
+            "topup": amount([p for p in sp if p.get("kind") == "topup"]), "approx": amount(pp),
+            "unknown": any(p.get("amount") in (None, 0) for p in pp), "payers": payers,
+            "due": min((p.get("date") or "" for p in pp), default=None),
+            "last": max((p.get("date") or "" for p in sp), default=None),
+        })
+    rank = lambda r: 0 if r["pend"] and not r["paid"] else 1 if r["paid"] else 2
+    rows.sort(key=lambda r: (rank(r), r["due"] or "", -r["sum"], r["name"].lower()))
+    history = sorted((p for p in pays if (p.get("date") or "")[:7] == ym),
+                     key=lambda p: (p.get("date") or "", p.get("created_at") or 0), reverse=True)
+    days = []
+    for p in history:
+        if not days or days[-1][0] != p.get("date"):
+            days.append((p.get("date"), []))
+        days[-1][1].append(p)
+    upcoming = sorted((p for p in pays if p.get("status") == "pending"), key=lambda p: p.get("date") or "")
+    return {
+        "paid": paid, "pend": pend, "spent": amount(paid), "approx": amount(pend),
+        "unknown": sum(1 for p in pend if p.get("amount") in (None, 0)),
+        "topups": sum(1 for p in paid if p.get("kind") == "topup"),
+        "rows": rows, "days": days, "next": upcoming[0] if upcoming else None,
+    }
+
+
+def team_pending_label(due, today):
+    """«просрочено · 5 дек» / «до 12 дек · сегодня» / «до 12 дек · через 3 дня» / «до 30 дек»."""
+    d = team_days_to(due, today)
+    if d < 0:
+        return f"просрочено · {team_short_date(due)}"
+    tail = " · сегодня" if d == 0 else f" · через {d} {team_plural(d, 'день', 'дня', 'дней')}" if d <= 7 else ""
+    return f"до {team_short_date(due)}{tail}"
+
+
+def team_service_line(row, today, month_gen):
+    """Подпись и правая часть строки сервиса: (sub, sub_warn, amount, amount_dim, tag, tag_warn)."""
+    if row["pend"] and not row["paid"]:
+        right = "сумма ?" if row["unknown"] and not row["approx"] else f"≈ {team_money(row['approx'])}"
+        return team_pending_label(row["due"], today), True, right, True, ("" if right == "сумма ?" else "примерно"), False
+    if row["paid"]:
+        n = len(row["paid"])
+        sub = f"{n} {team_plural(n, 'оплата', 'оплаты', 'оплат')}" + (f" · {', '.join(row['payers'])}" if row["payers"] else "")
+        if row["pend"]:
+            tag, warn = (f"ещё ≈ {team_money(row['approx'])}" if row["approx"] else "ещё ?"), True
+        elif row["topup"]:
+            tag, warn = f"+{team_money(row['topup'])} докупка", False
+        else:
+            tag, warn = team_short_date(row["last"]), False
+        return sub, False, team_money(row["sum"]), False, tag, warn
+    return f"нет оплат за {month_gen}", False, "—", True, "", False
+
+
 class LipsyncTwoModeApp(_BaseApp):
     def __init__(self):
         super().__init__()
@@ -6078,6 +6567,22 @@ class LipsyncTwoModeApp(_BaseApp):
         self._key_dots = {}
         self._balance_lbl = None
         self._settings_widgets = None
+        # Команда: адрес сервера и сессия (team.json); пароль не хранится нигде.
+        self._team = load_team_state()
+        self._team_busy = False
+        self._team_users = None
+        self._team_message = None
+        self._team_temp_shown = None      # (имя, временный пароль) — только в памяти, до «Скрыть»
+        self._team_pending_pw = None      # временный пароль сразу после входа — для смены, только в памяти
+        self._team_change_open = False
+        self._team_snap = None            # последняя сводка «К сдаче» с сервера
+        self._to = None                   # состояние панели «Заказы»
+        self._team_pay_snap = None        # последняя сводка оплат с сервера
+        self._tp = None                   # состояние панели «Оплаты»
+        self._team_rev = None             # последний номер версии данных с сервера
+        self._team_polling = False
+        self._team_last_poll = 0.0
+        self._team_sync = None            # {"ok": bool, "at": время последнего успешного ответа}
         self.build_ui()
         self.add_roll()
         self.poll_logs()
@@ -6101,6 +6606,8 @@ class LipsyncTwoModeApp(_BaseApp):
         self.after(2000, self._check_elevenlabs)
         self.after(3000, self._refresh_balance_badge)
         self.after(4000, self._check_ytdlp_update)
+        self.after(3000, self._team_sync_tick)
+        self.bind("<FocusIn>", self._team_on_focus, add="+")
         self.after(5000, self._refresh_effects_catalog_async)     # каталог эффектов: раз в сутки, в фоне
         threading.Thread(target=self._voice_expiry_watcher, daemon=True).start()
 
@@ -7131,7 +7638,17 @@ class LipsyncTwoModeApp(_BaseApp):
                 (None, "update", "Обновить", "Проверить обновления приложения",
                  lambda: self.check_for_updates(silent=False)),
             ]),
-        ]
+        ] + self._team_nav_spec()
+
+    def _team_nav_spec(self):
+        """Раздел «Команда» — только если задан адрес сервера команды (у остальных пользователей его нет)."""
+        if not getattr(self, "_team", {}).get("server_url"):
+            return []
+        return [("team", "КОМАНДА", [
+            ("team_orders", "orders", "Заказы", "К сдаче: заказы видео команды", self.show_team_orders_panel),
+            ("team_payments", "payments", "Оплаты", "Оплаты сервисов команды", self.show_team_payments_panel),
+            ("team_account", "team", "Аккаунт", "Вход в команду, пароль, аккаунты", self.show_team_panel),
+        ])]
 
     def _key_spec(self):
         """Ключи: (id, название, задан ли, панель изменения, назначение, необязательный)."""
@@ -7160,6 +7677,7 @@ class LipsyncTwoModeApp(_BaseApp):
         return btn
 
     def _build_nav(self, parent):
+        self._nav_parent = parent
         self._nav_sections = {}
         for key, title, items in self._nav_spec():
             header = ctk.CTkButton(parent, text=f"{NAV_ARROW_OPEN}  {title}", anchor="w",
@@ -7172,6 +7690,18 @@ class LipsyncTwoModeApp(_BaseApp):
             for item in items:
                 self._nav_button(body, *item)
             self._nav_sections[key] = {"header": header, "body": body, "title": title}
+
+    def _rebuild_nav(self):
+        """Меню заново (появился или пропал раздел «Команда»). Кнопка «Настройки» внизу не трогается."""
+        parent = getattr(self, "_nav_parent", None)
+        if parent is None or not parent.winfo_exists():
+            return
+        for child in parent.winfo_children():
+            child.destroy()
+        self._nav_buttons = {k: v for k, v in self._nav_buttons.items() if k == "settings"}
+        self._build_nav(parent)
+        self._apply_nav_collapsed()
+        self._render_nav_active()
 
     def _nav_collapsed(self):
         return set(self._panel_state_get("sidebar", "collapsed") or [])
@@ -7392,6 +7922,7 @@ class LipsyncTwoModeApp(_BaseApp):
             "Хранилище — куда загружать видео и аудио перед отправкой в Sync. Окно стоимости показывает "
             "оценку перед запуском очереди.")
         sync_widgets = self._settings_rows(sync_body, self._sync_settings_spec())
+        self._team_settings_card(scroll)
         app_body = self._settings_card(scroll, "Приложение")
         self._settings_rows(app_body, self._app_settings_spec())
         self._settings_widgets = {"keys": keys, "rows": sync_widgets}
@@ -8995,6 +9526,1737 @@ class LipsyncTwoModeApp(_BaseApp):
         self.button(frame, "Сохранить ключ", save,
                     color=BTN_OK, hover=BTN_OK_HOVER, width=190).pack(
             anchor="e", padx=24, pady=(0, 20))
+
+    # ── Команда: вход, смена пароля, аккаунты (сервер команды) ──────────────────────
+    def _team_rerender(self):
+        """Перерисовка панелей команды на следующем тике: её часто просит кнопка, которую перерисовка удалит.
+        Рисуется только открытая панель (_render_panel проверяет активную)."""
+        def run():
+            for name in ("team_account", "team_orders", "team_payments"):
+                self._render_panel(name)
+        self.after(0, run)
+
+    def _team_client(self):
+        t = self._team
+        return TeamClient(t.get("server_url", ""), t.get("token", ""), t.get("ca_file", ""))
+
+    def _team_save(self):
+        try:
+            save_team_state(self._team)
+        except OSError as e:
+            self.log(f"Команда: не удалось сохранить вход ({type(e).__name__})")
+
+    def _team_user(self):
+        u = self._team.get("user")
+        return u if isinstance(u, dict) else None
+
+    def _team_set_session(self, token, user):
+        """Новая сессия или выход (token=None). Пароли сюда не попадают никогда."""
+        if token is None:
+            self._team.pop("token", None)
+            self._team.pop("user", None)
+        else:
+            self._team["token"] = token
+            self._team["user"] = user
+        self._team_users = None
+        self._team_snap = None
+        self._team_pay_snap = None
+        self._team_save()
+        self._team_rerender()
+
+    def _team_call(self, fn, on_ok=None, on_err=None, busy=True):
+        """fn(client) в фоновом потоке; on_ok(result) / on_err(TeamError) — в главном потоке.
+        Истёкшая сессия и «смени временный пароль» обрабатываются здесь же."""
+        if busy:
+            if self._team_busy:
+                return
+            self._team_busy = True
+            self._team_rerender()
+        client = self._team_client()
+
+        def work():
+            try:
+                result = fn(client)
+            except TeamError as e:
+                self.after(0, lambda err=e: done(None, err, client))
+                return
+            except Exception as e:
+                self.log(f"Команда: ошибка {type(e).__name__}")
+                self.after(0, lambda: done(None, TeamError("Неожиданная ошибка. Попробуй ещё раз."), client))
+                return
+            self.after(0, lambda: done(result, None, client))
+
+        def done(result, err, client):
+            if busy:
+                self._team_busy = False
+            if err is not None:
+                if err.code == "auth" and self._team.get("token"):
+                    self._team_set_session(None, None)
+                    self._team_message = ("Сессия закончилась — войди снова.", "#fbbf24")
+                elif err.code == "must_change_password" and self._team_user():
+                    self._team["user"] = dict(self._team_user(), must_change_password=True)
+                    self._team_save()
+                if on_err:
+                    on_err(err)
+                else:
+                    self._team_message = (str(err), "#f87171")
+            elif on_ok:
+                on_ok(result)
+            self._team_rerender()
+
+        threading.Thread(target=work, daemon=True, name="TeamApi").start()
+
+    def show_team_panel(self):
+        scroll = self._start_panel("team_account")
+        if scroll is None:
+            self._team_refresh()
+            return
+        self._enable_mousewheel(scroll)
+        self._team_holder = ctk.CTkFrame(scroll, fg_color="transparent")
+        self._team_holder.pack(fill="both", expand=True)
+        self._team_drawn = None
+        self._register_renderer("team_account", self._render_team_panel)
+        self._team_refresh()
+
+    def _team_refresh(self):
+        """Свежие данные о себе и (для админа) список аккаунтов — тихо, в фоне."""
+        if not self._team.get("token"):
+            return
+
+        def fetch(client):
+            me = client.me()
+            users = client.users() if me and not me.get("must_change_password") and me.get("role") == "admin" else None
+            return me, users
+
+        def ok(res):
+            me, users = res
+            if isinstance(me, dict):
+                self._team["user"] = me
+                self._team_save()
+            self._team_users = users
+
+        self._team_call(fetch, ok, on_err=lambda e: None if e.code in ("auth", "must_change_password")
+                        else setattr(self, "_team_message", (str(e), "#f87171")), busy=False)
+
+    def _team_view(self):
+        if not self._team.get("server_url"):
+            return "no_server"
+        if not self._team.get("token"):
+            return "login"
+        if (self._team_user() or {}).get("must_change_password") or self._team_change_open:
+            return "change"
+        return "account"
+
+    def _render_team_panel(self):
+        holder = getattr(self, "_team_holder", None)
+        if holder is None or not holder.winfo_exists():
+            return
+        u = self._team_user() or {}
+        key = (self._team_view(), self._team_busy, self._team_message, id(self._team_users),
+               u.get("name"), u.get("role"), self._team_temp_shown)
+        if key == self._team_drawn:
+            return
+        self._team_drawn = key
+        for child in holder.winfo_children():
+            child.destroy()
+        view = key[0]
+        {"no_server": self._team_draw_no_server, "login": self._team_draw_login,
+         "change": self._team_draw_change, "account": self._team_draw_account}[view](holder)
+
+    def _team_card(self, parent, title, subtitle=""):
+        card = ctk.CTkFrame(parent, fg_color=PANEL, corner_radius=20)
+        card.pack(fill="x", padx=20, pady=(0, 14))
+        self.label(card, title, size=20, weight="bold").pack(anchor="w", padx=22, pady=(18, 2))
+        if subtitle:
+            lbl = self.label(card, subtitle, size=12, color=MUTED)
+            lbl.configure(wraplength=460)
+            lbl.pack(anchor="w", fill="x", padx=22, pady=(0, 6))
+        body = ctk.CTkFrame(card, fg_color="transparent")
+        body.pack(fill="x", padx=22, pady=(4, 18))
+        return body
+
+    def _team_entry(self, parent, title, secret=False):
+        self.label(parent, title, size=13, color=MUTED).pack(anchor="w", pady=(6, 2))
+        e = ctk.CTkEntry(parent, height=38, font=ctk.CTkFont(size=14), show="•" if secret else "")
+        e.pack(fill="x")
+        self._fix_paste(e)
+        return e
+
+    def _team_message_label(self, parent):
+        text, color = self._team_message or ("", MUTED)
+        lbl = self.label(parent, text, size=13, color=color)
+        lbl.configure(wraplength=440)
+        lbl.pack(anchor="w", fill="x", pady=(8, 0))
+        return lbl
+
+    def _team_title(self, parent):
+        self.label(parent, "Команда", size=24, weight="bold").pack(anchor="w", padx=24, pady=(20, 12))
+
+    def _team_draw_no_server(self, parent):
+        self._team_title(parent)
+        body = self._team_card(parent, "Сервер команды не задан",
+                               "Адрес сервера выдаёт админ команды. Укажи его в Настройках → Команда.")
+        self.button(body, "Открыть Настройки", self.show_settings_panel, color=BTN, hover=BTN_HOVER,
+                    width=190).pack(anchor="w")
+
+    def _team_draw_login(self, parent):
+        self._team_title(parent)
+        body = self._team_card(parent, "Вход", "Логин и пароль выдаёт админ. Временный пароль при первом "
+                                              "входе нужно сменить на свой.")
+        login_e = self._team_entry(body, "Логин")
+        pw_e = self._team_entry(body, "Пароль", secret=True)
+        msg = self._team_message_label(body)
+
+        def submit(_e=None):
+            lg, pw = login_e.get().strip(), pw_e.get()
+            pw_e.delete(0, "end")
+            if not lg or not pw:
+                msg.configure(text="Введи логин и пароль.", text_color="#f87171")
+                return
+            self._team_message = None
+
+            def ok(user):
+                self._team_pending_pw = pw if user.get("must_change_password") else None
+                self._team_set_session(client_holder["c"].token, user)
+                self.log(f"Команда: вход выполнен ({user.get('name', '')})")
+                self._team_refresh()
+
+            client_holder = {}
+
+            def call(client):
+                client_holder["c"] = client
+                return client.login(lg, pw)
+
+            self._team_call(call, ok, on_err=lambda e: setattr(self, "_team_message", (str(e), "#f87171")))
+
+        btn = self.button(body, "Входим…" if self._team_busy else "Войти", submit, color=BTN_OK,
+                          hover=BTN_OK_HOVER, width=160)
+        btn.pack(anchor="w", pady=(14, 0))
+        if self._team_busy:
+            btn.configure(state="disabled")
+        for e in (login_e, pw_e):
+            e.bind("<Return>", submit)
+        login_e.focus_set()
+
+    def _team_draw_change(self, parent):
+        u = self._team_user() or {}
+        forced = bool(u.get("must_change_password"))
+        self._team_title(parent)
+        body = self._team_card(
+            parent, "Смени временный пароль" if forced else "Сменить пароль",
+            (f"Придумай свой пароль: не короче {TEAM_PASSWORD_MIN_LEN} символов и не равный логину. "
+             "Его будешь знать только ты — на сервере хранится только хеш."))
+        pending = getattr(self, "_team_pending_pw", None)
+        cur_e = None if pending else self._team_entry(body, "Текущий пароль" if not forced else "Временный пароль",
+                                                      secret=True)
+        new_e = self._team_entry(body, "Новый пароль", secret=True)
+        rep_e = self._team_entry(body, "Новый пароль ещё раз", secret=True)
+        msg = self._team_message_label(body)
+
+        def submit(_e=None):
+            cur = pending or (cur_e.get() if cur_e else "")
+            new, rep = new_e.get(), rep_e.get()
+            for e in (cur_e, new_e, rep_e):
+                if e is not None:
+                    e.delete(0, "end")
+            problem = (team_password_problem(new, u.get("login", "")) or
+                       ("Пароли не совпали." if new != rep else None) or
+                       ("Введи текущий пароль." if not cur else None))
+            if problem:
+                msg.configure(text=problem, text_color="#f87171")
+                return
+            self._team_message = None
+
+            def ok(user):
+                self._team_pending_pw = None
+                self._team_change_open = False
+                if isinstance(user, dict):
+                    self._team["user"] = user
+                self._team_save()
+                self._team_message = ("✓ Пароль изменён. Другие устройства вышли из аккаунта.", "#86efac")
+                self._team_refresh()
+
+            def err(e):
+                if e.code == "bad_current_password":
+                    self._team_pending_pw = None    # временный мог смениться — спросим заново
+                self._team_message = (str(e), "#f87171")
+
+            self._team_call(lambda c: c.change_password(cur, new), ok, err)
+
+        row = ctk.CTkFrame(body, fg_color="transparent")
+        row.pack(anchor="w", pady=(14, 0))
+        btn = self.button(row, "Сохраняю…" if self._team_busy else "Сохранить пароль", submit, color=BTN_OK,
+                          hover=BTN_OK_HOVER, width=190)
+        btn.pack(side="left")
+        if self._team_busy:
+            btn.configure(state="disabled")
+        if forced:
+            self.button(row, "Выйти", lambda: self._team_logout(False), color=BTN, hover=BTN_HOVER,
+                        width=110).pack(side="left", padx=(10, 0))
+        else:
+            def cancel():
+                self._team_change_open = False
+                self._team_message = None
+                self._team_rerender()
+            self.button(row, "Отмена", cancel, color=BTN, hover=BTN_HOVER, width=110).pack(side="left", padx=(10, 0))
+        for e in (cur_e, new_e, rep_e):
+            if e is not None:
+                e.bind("<Return>", submit)
+        (cur_e or new_e).focus_set()
+
+    def _team_logout(self, everywhere):
+        def finish(_res=None):
+            self._team_pending_pw = None
+            self._team_change_open = False
+            self._team_set_session(None, None)
+            self._team_message = ("Ты вышел на всех устройствах." if everywhere else "Ты вышел.", MUTED)
+            self.log("Команда: выход" + (" на всех устройствах" if everywhere else ""))
+
+        def err(e):
+            if everywhere and e.code != "auth":
+                self._team_message = (f"Не удалось выйти на всех устройствах: {e}", "#f87171")
+                return
+            finish()      # «Выйти» на этом компьютере работает и без связи с сервером
+
+        self._team_call(lambda c: c.logout(everywhere), finish, err)
+
+    def _team_draw_account(self, parent):
+        u = self._team_user() or {}
+        admin = u.get("role") == "admin"
+        self._team_title(parent)
+        body = self._team_card(parent, u.get("name") or "Аккаунт",
+                               f"Логин {u.get('login', '')}" + (" · админ" if admin else ""))
+        self._team_message_label(body)
+        row = ctk.CTkFrame(body, fg_color="transparent")
+        row.pack(anchor="w", pady=(10, 0))
+
+        def open_change():
+            self._team_change_open = True
+            self._team_message = None
+            self._team_rerender()
+
+        self.button(row, "Сменить пароль", open_change, color=BTN, hover=BTN_HOVER, width=160).pack(side="left")
+        self.button(row, "Выйти", lambda: self._team_logout(False), color=BTN, hover=BTN_HOVER,
+                    width=100).pack(side="left", padx=(8, 0))
+        self.button(row, "Выйти на всех устройствах", lambda: self._team_logout(True), color=BTN,
+                    hover=BTN_HOVER, width=230).pack(side="left", padx=(8, 0))
+        if admin:
+            self._team_draw_admin(parent)
+
+    def _team_draw_admin(self, parent):
+        body = self._team_card(parent, "Аккаунты команды",
+                               "Новому участнику выдаётся временный пароль — передай его лично. "
+                               "При первом входе программа попросит сменить его. Чужой пароль не видит никто.")
+        if self._team_temp_shown:
+            who, temp = self._team_temp_shown
+            box = ctk.CTkFrame(body, fg_color=CARD, corner_radius=12)
+            box.pack(fill="x", pady=(0, 12))
+            self.label(box, f"Временный пароль для {who}:", size=13, color=MUTED).pack(anchor="w", padx=14, pady=(10, 0))
+            pw_row = ctk.CTkFrame(box, fg_color="transparent")
+            pw_row.pack(fill="x", padx=14, pady=(4, 4))
+            self.label(pw_row, temp, size=20, weight="bold").pack(side="left")
+
+            def copy():
+                self.clipboard_clear()
+                self.clipboard_append(temp)
+
+            def hide():
+                self._team_temp_shown = None
+                self._team_rerender()
+
+            self.button(pw_row, "Скопировать", copy, color=BTN, hover=BTN_HOVER, width=130).pack(side="right")
+            self.label(box, "Покажется один раз. После «Скрыть» его не увидит никто.", size=11,
+                       color=MUTED).pack(anchor="w", padx=14)
+            self.button(box, "Скрыть", hide, color=BTN, hover=BTN_HOVER, width=100).pack(anchor="e", padx=14,
+                                                                                       pady=(0, 10))
+        users = self._team_users
+        if users is None:
+            self.label(body, "Загружаю список…", size=13, color=MUTED).pack(anchor="w")
+        me_id = (self._team_user() or {}).get("id")
+        for usr in users or []:
+            line = ctk.CTkFrame(body, fg_color="transparent")
+            line.pack(fill="x", pady=3)
+            status = []
+            if usr.get("role") == "admin":
+                status.append("админ")
+            if usr.get("archived"):
+                status.append("отключён")
+            elif usr.get("must_change_password"):
+                status.append("ещё не сменил временный пароль")
+            elif usr.get("last_login_at"):
+                status.append("входил " + time.strftime("%d.%m %H:%M", time.localtime(usr["last_login_at"])))
+            info = ctk.CTkFrame(line, fg_color="transparent")
+            info.pack(side="left", fill="x", expand=True)
+            self.label(info, f"{usr.get('name', '')}  ·  {usr.get('login', '')}", size=14, weight="bold").pack(anchor="w")
+            self.label(info, ", ".join(status), size=11, color=MUTED).pack(anchor="w")
+            if usr.get("id") == me_id:
+                continue
+            uid, name = usr.get("id"), usr.get("name", "")
+            if usr.get("archived"):
+                self.button(line, "Включить", lambda i=uid: self._team_admin_archive(i, False), color=BTN,
+                            hover=BTN_HOVER, width=100).pack(side="right")
+            else:
+                self.button(line, "Отключить", lambda i=uid, n=name: self._team_admin_archive(i, True, n),
+                            color=BTN, hover=BTN_HOVER, width=100).pack(side="right")
+                self.button(line, "Сбросить пароль", lambda i=uid, n=name: self._team_admin_reset(i, n),
+                            color=BTN, hover=BTN_HOVER, width=150).pack(side="right", padx=(0, 8))
+
+        self.label(body, "Новый участник", size=14, weight="bold").pack(anchor="w", pady=(14, 0))
+        form = ctk.CTkFrame(body, fg_color="transparent")
+        form.pack(fill="x")
+        name_e = self._team_entry(form, "Имя (как показывать в заказах)")
+        login_e = self._team_entry(form, "Логин (без пробелов)")
+
+        def create():
+            name, lg = name_e.get().strip(), login_e.get().strip()
+            if not name or not lg:
+                self._team_message = ("Введи имя и логин нового участника.", "#f87171")
+                self._team_rerender()
+                return
+
+            def ok(res):
+                self._team_temp_shown = (res.get("user", {}).get("name", name), res.get("temp_password", ""))
+                self._team_message = None
+                self._team_refresh()
+
+            self._team_call(lambda c: c.create_user(name, lg), ok)
+
+        self.button(body, "Создать аккаунт", create, color=BTN_OK, hover=BTN_OK_HOVER, width=180).pack(
+            anchor="w", pady=(12, 0))
+
+    def _team_admin_reset(self, user_id, name):
+        if not messagebox.askyesno("Сбросить пароль", f"Выдать {name} новый временный пароль?\n"
+                                   "Старый пароль перестанет работать, все устройства выйдут.", parent=self):
+            return
+
+        def ok(temp):
+            self._team_temp_shown = (name, temp or "")
+            self._team_refresh()
+
+        self._team_call(lambda c: c.reset_password(user_id), ok)
+
+    def _team_admin_archive(self, user_id, archived, name=""):
+        if archived and not messagebox.askyesno(
+                "Отключить аккаунт", f"Отключить {name}? Войти он не сможет, его записи останутся.", parent=self):
+            return
+        self._team_call(lambda c: c.set_archived(user_id, archived), lambda _r: self._team_refresh())
+
+    # ── Команда → Заказы: экран «К сдаче» и «Новый заказ» ──────────────────────────
+    def _team_ready(self):
+        u = self._team_user() or {}
+        return bool(self._team.get("token")) and not u.get("must_change_password")
+
+    def _team_is_admin(self):
+        return (self._team_user() or {}).get("role") == "admin"
+
+    def show_team_orders_panel(self):
+        pin = self._start_panel_pinned("team_orders")
+        if pin is None:
+            self._team_orders_load()
+            return
+        self._enable_mousewheel(pin["scroll"])
+        self._to = {"pin": pin, "drawn": None, "mode": "list", "form": None, "toast": None, "toast_job": None,
+                    "show_all_done": False, "error": None, "loading": False}
+        self._register_renderer("team_orders", self._render_team_orders)
+        self._team_orders_load()
+
+    def _team_orders_load(self, quiet=True):
+        """Свежая сводка с сервера (в фоне). quiet — без «Загружаю…» поверх уже показанных данных."""
+        to = getattr(self, "_to", None)
+        if to is None or not self._team_ready() or to["loading"]:
+            return
+        to["loading"] = True
+        if not quiet or self._team_snap is None:
+            self._team_rerender()
+
+        def ok(snap):
+            to["loading"] = False
+            to["error"] = None
+            if isinstance(snap, dict):
+                self._team_snap = snap
+
+        def err(e):
+            to["loading"] = False
+            to["error"] = str(e)
+
+        self._team_call(lambda c: c.tracker(), ok, err, busy=False)
+
+    def _to_clear(self, frame):
+        for child in frame.winfo_children():
+            child.destroy()
+
+    def _render_team_orders(self):
+        to = getattr(self, "_to", None)
+        if to is None or not to["pin"]["scroll"].winfo_exists():
+            return
+        u = self._team_user() or {}
+        if not self._team_ready():
+            key = ("login", bool(self._team.get("token")))
+        elif to["mode"] != "list":
+            # Текст в полях (комментарий, новый заказчик) в ключ не входит: печать не перерисовывает форму,
+            # и фоновое обновление данных не сбрасывает поле ввода, пока справочники те же.
+            snap = self._team_snap or {}
+            key = ("form", repr({k: v for k, v in to["form"].items() if k not in ("note", "new_client")}),
+                   repr(snap.get("clients")), repr(snap.get("members")), snap.get("today"))
+        elif self._team_snap is None:
+            key = ("loading", to["error"], to["loading"])
+        else:
+            mine = bool(self._panel_state_get("team_orders", "mine", False))
+            view = team_tracker_view(self._team_snap, u.get("id"), mine)
+            key = ("list", repr({k: v for k, v in view.items() if k != "rows"}),
+                   repr([{k: r[k] for k in ("id", "done", "count", "due", "meta", "note")} for r in view["rows"]]),
+                   mine, to["show_all_done"], to["error"], u.get("role"), self._team_sync_note())
+        if key != to["drawn"]:
+            to["drawn"] = key
+            top, scroll = to["pin"]["top"], to["pin"]["scroll"]
+            self._to_clear(top)
+            self._to_clear(scroll)
+            if key[0] == "login":
+                self._to_draw_login(scroll)
+            elif key[0] == "form":
+                self._to_draw_form(top, scroll)
+            elif key[0] == "loading":
+                self._to_draw_loading(scroll)
+            else:
+                self._to_draw_list(top, scroll, view, mine)
+        self._to_draw_bottom()
+
+    def _to_draw_login(self, scroll):
+        body = self._team_card(scroll, "Заказы команды", "Чтобы видеть заказы, войди в аккаунт команды."
+                               if not self._team.get("token") else "Сначала смени временный пароль.")
+        self.button(body, "Открыть «Аккаунт»", self.show_team_panel, color=BTN_OK, hover=BTN_OK_HOVER,
+                    width=200).pack(anchor="w")
+
+    def _to_draw_loading(self, scroll):
+        to = self._to
+        if to["error"]:
+            body = self._team_card(scroll, "Не удалось загрузить заказы", to["error"])
+            self.button(body, "Повторить", lambda: self._team_orders_load(quiet=False), color=BTN,
+                        hover=BTN_HOVER, width=140).pack(anchor="w")
+        else:
+            self.label(scroll, "Загружаю заказы…", size=14, color=MUTED).pack(anchor="w", padx=24, pady=24)
+
+    # — список —
+    def _to_avatar(self, parent, text, tint, size=40):
+        return ctk.CTkLabel(parent, text=text, width=size, height=size, corner_radius=size // 2, fg_color=tint,
+                            text_color="#15171C", font=ctk.CTkFont(size=max(11, size // 3), weight="bold"))
+
+    def _to_draw_list(self, top, scroll, view, mine):
+        to = self._to
+        u = self._team_user() or {}
+        head = ctk.CTkFrame(top, fg_color="transparent")
+        head.pack(fill="x", padx=24, pady=(18, 8))
+        titles = ctk.CTkFrame(head, fg_color="transparent")
+        titles.pack(side="left")
+        self.label(titles, view["header"], size=13, color=MUTED).pack(anchor="w")
+        self.label(titles, "К сдаче", size=26, weight="bold").pack(anchor="w")
+        if self._team_is_admin():
+            ctk.CTkButton(head, text="+", width=44, height=44, corner_radius=22, fg_color=TEAM_ACCENT,
+                          hover_color=TEAM_ACCENT_HOVER, text_color="white", font=ctk.CTkFont(size=24, weight="bold"),
+                          command=lambda: self._to_open_form(None)).pack(side="right")
+        av = self._to_avatar(head, team_initials(u.get("name")), team_tint(u.get("id")), 44)
+        av.pack(side="right", padx=(0, 10))
+        HoverTip(av, f"{u.get('name', '')} — аккаунт")
+        av.bind("<Button-1>", lambda e: self.show_team_panel())
+
+        tiles = ctk.CTkFrame(scroll, fg_color="transparent")
+        tiles.pack(fill="x", padx=20, pady=(4, 10))
+        for col, (title, value, bg, title_fg, val_fg) in enumerate((
+                ("Осталось сдать", view["left"], CARD, MUTED, TEXT),
+                ("Горит", view["hot"], TEAM_URGENCY_STYLE[2]["bg"], TEAM_URGENCY_STYLE[2]["fg"], TEXT),
+                ("Сдано сегодня", view["today"], CARD, MUTED, TEAM_SUCCESS))):
+            tiles.grid_columnconfigure(col, weight=1, uniform="tiles")
+            t = ctk.CTkFrame(tiles, fg_color=bg, corner_radius=18)
+            t.grid(row=0, column=col, sticky="nsew", padx=4)
+            self.label(t, title, size=12, color=title_fg).pack(anchor="w", padx=14, pady=(12, 0))
+            self.label(t, str(value), size=30, weight="bold", color=val_fg).pack(anchor="w", padx=14, pady=(0, 10))
+
+        seg = ctk.CTkFrame(scroll, fg_color=PANEL, corner_radius=14)
+        seg.pack(fill="x", padx=24, pady=(0, 10))
+        seg.grid_columnconfigure((0, 1), weight=1, uniform="seg")
+        for col, (text, on, value) in enumerate(((f"Мои · {view['mine_count']}", mine, True),
+                                                 (f"Все · {view['all_count']}", not mine, False))):
+            ctk.CTkButton(seg, text=text, height=40, corner_radius=12, fg_color=BTN_HOVER if on else "transparent",
+                          hover_color=BTN_HOVER, text_color=TEXT if on else MUTED,
+                          font=ctk.CTkFont(size=14, weight="bold"),
+                          command=lambda v=value: self._to_set_mine(v)).grid(row=0, column=col, sticky="ew",
+                                                                             padx=4, pady=4)
+        for msg in (to["error"], self._team_sync_note()):
+            if msg:
+                lbl = self.label(scroll, msg, size=12, color="#f87171")
+                lbl.configure(wraplength=460)
+                lbl.pack(anchor="w", padx=24, pady=(0, 6))
+        for row in view["rows"]:
+            self._to_draw_card(scroll, row)
+        if view["empty"]:
+            self.label(scroll, "На тебе сейчас ничего не висит." if mine else "Открытых заказов нет.",
+                       size=14, color=MUTED).pack(anchor="w", padx=24, pady=(10, 14))
+
+        if view["clients"]:
+            box = ctk.CTkFrame(scroll, fg_color=PANEL, corner_radius=20)
+            box.pack(fill="x", padx=20, pady=(10, 10))
+            self.label(box, "По заказчикам", size=15, weight="bold").pack(anchor="w", padx=18, pady=(14, 6))
+            grid = ctk.CTkFrame(box, fg_color="transparent")
+            grid.pack(fill="x", padx=18, pady=(0, 14))
+            grid.grid_columnconfigure(0, weight=1)
+            for r, c in enumerate(view["clients"]):
+                self.label(grid, c["name"], size=13).grid(row=r, column=0, sticky="w", pady=2)
+                for col, text in enumerate((f"{c['ordered']} зак.", f"{c['done']} сд.", f"{c['left']} ост."), 1):
+                    color = (TEXT if c["left"] else MUTED) if col == 3 else MUTED
+                    self.label(grid, text, size=13, weight="bold" if col == 3 else "normal", color=color).grid(
+                        row=r, column=col, sticky="e", padx=(14, 0), pady=2)
+
+        if view["finished"]:
+            box = ctk.CTkFrame(scroll, fg_color=PANEL, corner_radius=20)
+            box.pack(fill="x", padx=20, pady=(0, 16))
+            self.label(box, f"Готово · {view['done_count']}", size=15, weight="bold").pack(
+                anchor="w", padx=18, pady=(14, 4))
+            pairs = list(zip(view["finished"], view["finished_orders"]))
+            items = pairs if to["show_all_done"] else pairs[:TEAM_FINISHED_SHOWN]
+            for text, order in items:
+                line = ctk.CTkFrame(box, fg_color="transparent")
+                line.pack(fill="x", padx=18, pady=1)
+                if self._team_is_admin():      # закрытый заказ: «Изменить» / «Удалить» — как у открытых
+                    ctk.CTkButton(line, text="⋯", width=30, height=26, corner_radius=8, fg_color="transparent",
+                                  hover_color=BTN_HOVER, text_color=MUTED, font=ctk.CTkFont(size=15, weight="bold"),
+                                  command=lambda o=order: self._to_card_menu(o)).pack(side="right")
+                self.label(line, "✓", size=14, weight="bold", color=TEAM_SUCCESS).pack(side="left", padx=(0, 8))
+                lbl = self.label(line, text, size=13, color=MUTED)
+                lbl.configure(wraplength=420)
+                lbl.pack(side="left", fill="x")
+            if len(view["finished"]) > TEAM_FINISHED_SHOWN:
+                ctk.CTkButton(box, text="Свернуть" if to["show_all_done"] else "Показать все", width=120, height=28,
+                              fg_color="transparent", hover_color=BTN_HOVER, text_color="#B4C3FF",
+                              command=self._to_toggle_done).pack(anchor="w", padx=10, pady=(2, 10))
+            else:
+                ctk.CTkFrame(box, fg_color="transparent", height=10).pack()
+
+    def _to_draw_card(self, parent, row):
+        st = row["style"]
+        card = ctk.CTkFrame(parent, fg_color=CARD, corner_radius=20, border_width=1, border_color=st["border"])
+        card.pack(fill="x", padx=20, pady=5)
+        top = ctk.CTkFrame(card, fg_color="transparent")
+        top.pack(fill="x", padx=14, pady=(12, 6))
+        self._to_avatar(top, row["ini"], row["tint"]).pack(side="left")
+        info = ctk.CTkFrame(top, fg_color="transparent")
+        info.pack(side="left", fill="x", expand=True, padx=(10, 6))
+        self.label(info, row["client"], size=15, weight="bold").pack(anchor="w")
+        self.label(info, row["meta"], size=12, color=MUTED).pack(anchor="w")
+        ctk.CTkButton(top, text="⋯", width=34, height=30, corner_radius=10, fg_color="transparent",
+                      hover_color=BTN_HOVER, text_color=MUTED, font=ctk.CTkFont(size=16, weight="bold"),
+                      command=lambda o=row["order"]: self._to_card_menu(o)).pack(side="right")
+        ctk.CTkLabel(top, text=row["due"], fg_color=st["bg"], text_color=st["fg"], corner_radius=12, height=26,
+                     font=ctk.CTkFont(size=12, weight="bold")).pack(side="right", padx=(6, 4), ipadx=8)
+        if row["note"]:
+            note = self.label(card, row["note"], size=12, color=MUTED)
+            note.configure(wraplength=440)
+            note.pack(anchor="w", fill="x", padx=64, pady=(0, 4))
+        bottom = ctk.CTkFrame(card, fg_color="transparent")
+        bottom.pack(fill="x", padx=14, pady=(2, 12))
+        ctk.CTkButton(bottom, text="+1 сдал", width=110, height=44, corner_radius=14, fg_color=TEAM_ACCENT,
+                      hover_color=TEAM_ACCENT_HOVER, text_color="white", font=ctk.CTkFont(size=14, weight="bold"),
+                      command=lambda o=row["order"]: self._to_deliver(o, 1)).pack(side="right")
+        prog = ctk.CTkFrame(bottom, fg_color="transparent")
+        prog.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        bar = ctk.CTkProgressBar(prog, height=8, corner_radius=4, fg_color="#262A33", progress_color=st["bar"])
+        bar.set(row["progress"])
+        bar.pack(fill="x", pady=(6, 4))
+        self.label(prog, f"сдано {row['done']} из {row['count']}", size=12, color=MUTED).pack(anchor="w")
+
+    def _to_set_mine(self, mine):
+        self._panel_state_set("team_orders", mine=bool(mine))
+        self._team_rerender()
+
+    def _to_toggle_done(self):
+        self._to["show_all_done"] = not self._to["show_all_done"]
+        self._team_rerender()
+
+    def _to_card_menu(self, order):
+        menu = tk.Menu(self, tearoff=0)
+        if order.get("status") != "done":
+            menu.add_command(label="Сдать несколько…", command=lambda: self._to_deliver_many(order))
+        if self._team_is_admin():
+            menu.add_command(label="Изменить", command=lambda: self._to_open_form(order))
+            if order.get("status") != "done":
+                menu.add_separator()
+            menu.add_command(label="Удалить", command=lambda: self._to_delete(order))
+        try:
+            menu.tk_popup(self.winfo_pointerx(), self.winfo_pointery())
+        finally:
+            menu.grab_release()
+
+    # — плашка «Отменить» —
+    def _to_toast(self, text, undo=None, error=False):
+        to = self._to
+        if to.get("toast_job"):
+            self.after_cancel(to["toast_job"])
+        to["toast"] = {"text": text, "undo": undo, "error": error}
+        to["toast_job"] = self.after(TEAM_UNDO_SEC * 1000, self._to_toast_hide)
+        self._to_draw_bottom()
+
+    def _to_toast_hide(self):
+        to = self._to
+        to["toast"], to["toast_job"] = None, None
+        self._to_draw_bottom()
+
+    def _to_draw_bottom(self):
+        to = getattr(self, "_to", None)
+        if to is None:
+            return
+        bottom = to["pin"]["bottom"]
+        if not bottom.winfo_exists():
+            return
+        state = ("form", repr(to["form"])) if to["mode"] != "list" and self._team_ready() else repr(to["toast"])
+        if getattr(bottom, "_drawn", None) == state:
+            return
+        bottom._drawn = state
+        self._to_clear(bottom)
+        if to["mode"] != "list" and self._team_ready():
+            self._to_draw_form_bottom(bottom)
+            return
+        t = to["toast"]
+        if not t:
+            return
+        bar = ctk.CTkFrame(bottom, fg_color="#3a1f1f" if t["error"] else "#2C313B", corner_radius=14)
+        bar.pack(fill="x", padx=20, pady=10)
+        lbl = self.label(bar, t["text"], size=13, color="#fca5a5" if t["error"] else TEXT)
+        lbl.configure(wraplength=360)
+        lbl.pack(side="left", padx=14, pady=10)
+        if t["undo"]:
+            def run(fn=t["undo"]):
+                self._to_toast_hide()
+                fn()
+            ctk.CTkButton(bar, text="Отменить", width=110, height=34, corner_radius=10, fg_color="transparent",
+                          hover_color=BTN_HOVER, text_color="#B4C3FF", font=ctk.CTkFont(size=13, weight="bold"),
+                          command=run).pack(side="right", padx=8)
+
+    # — действия —
+    def _to_action_error(self, e):
+        self._to_toast(str(e), error=True)
+        self._team_orders_load()
+
+    def _to_deliver(self, order, count):
+        snap = self._team_snap
+        if snap is None:
+            return
+        self._team_snap = team_apply_delivery(snap, order["id"], count)    # сразу видно, сервер догонит
+        self._team_rerender()
+        client = order.get("client_name") or "—"
+
+        def ok(res):
+            o = res.get("order") or {}
+            did = res.get("delivery_id")
+            text = (f"Заказ {client} сдан полностью" if res.get("closed")
+                    else f"+{count} для {client} · {o.get('delivered', '?')} из {o.get('count', '?')}")
+            self._to_toast(text, undo=(lambda: self._to_undo_delivery(did)) if did else None)
+            self._team_orders_load()
+
+        self._team_call(lambda c: c.deliver(order["id"], count), ok, self._to_action_error, busy=False)
+
+    def _to_undo_delivery(self, delivery_id):
+        self._team_call(lambda c: c.undo_delivery(delivery_id),
+                        lambda _r: (self._to_toast("Сдача отменена"), self._team_orders_load()),
+                        self._to_action_error, busy=False)
+
+    def _to_deliver_many(self, order):
+        left = int(order.get("count") or 0) - int(order.get("delivered") or 0)
+        dlg = ctk.CTkInputDialog(title="Сдать несколько",
+                                 text=f"{order.get('client_name', '')}: сколько видео сдано? (осталось {left})")
+        value = (dlg.get_input() or "").strip()
+        if not value:
+            return
+        if not value.isdigit() or not 1 <= int(value) <= left:
+            self._to_toast(f"Введи число от 1 до {left}.", error=True)
+            return
+        self._to_deliver(order, int(value))
+
+    def _to_delete(self, order):
+        client = order.get("client_name") or "—"
+
+        def ok(_r):
+            self._to_toast(f"Заказ {client} удалён", undo=lambda: self._team_call(
+                lambda c: c.set_order_deleted(order["id"], False),
+                lambda _r: (self._to_toast(f"Заказ {client} возвращён"), self._team_orders_load()),
+                self._to_action_error, busy=False))
+            self._team_orders_load()
+
+        self._team_call(lambda c: c.set_order_deleted(order["id"], True), ok, self._to_action_error, busy=False)
+
+    # — форма «Новый заказ» / «Изменить» —
+    def _to_open_form(self, order):
+        me = (self._team_user() or {}).get("id")
+        if order:
+            # исполнитель как есть (у перенесённых заказов его нет — «старые данные»); сохраняются только изменения
+            form = {"order_id": order["id"], "client_id": order.get("client_id"), "count": int(order.get("count") or 1),
+                    "assignee_id": order.get("assignee_id"), "due": order.get("due_date"),
+                    "note": order.get("note") or ""}
+            form["orig"] = dict(form)
+        else:
+            form = {"order_id": None, "client_id": None, "count": 1, "assignee_id": me, "due": None, "note": ""}
+        form.update(adding_client=False, new_client="", errors={}, saving=False)
+        self._to["form"] = form
+        self._to["mode"] = "edit" if order else "new"
+        self._team_rerender()
+
+    def _to_close_form(self):
+        self._to["mode"], self._to["form"] = "list", None
+        self._team_rerender()
+
+    def _to_form_set(self, **fields):
+        self._to["form"].update(fields)
+        self._team_rerender()
+
+    def _to_chips(self, parent, items, max_px=470):
+        """Чипы с переносом по строкам. items: (текст, выбран, команда)."""
+        font = ctk.CTkFont(size=13, weight="bold")
+        row, used = None, max_px + 1
+        for text, on, cmd in items:
+            w = font.measure(text) + 34
+            if used + w > max_px:
+                row = ctk.CTkFrame(parent, fg_color="transparent")
+                row.pack(anchor="w", pady=2)
+                used = 0
+            ctk.CTkButton(row, text=text, height=40, width=max(56, w), corner_radius=20, font=font,
+                          fg_color=TEAM_ACCENT if on else CARD, hover_color=TEAM_ACCENT_HOVER if on else BTN_HOVER,
+                          text_color="white" if on else TEXT, command=cmd).pack(side="left", padx=(0, 6))
+            used += w + 6
+
+    def _to_field(self, parent, title, error=None):
+        self.label(parent, title, size=13, weight="bold", color=MUTED).pack(anchor="w", padx=24, pady=(14, 6))
+        box = ctk.CTkFrame(parent, fg_color="transparent")
+        box.pack(fill="x", padx=24)
+        if error:
+            self.label(parent, error, size=12, color="#f87171").pack(anchor="w", padx=24, pady=(4, 0))
+        return box
+
+    def _to_draw_form(self, top, scroll):
+        to, f = self._to, self._to["form"]
+        snap = self._team_snap or {}
+        me = (self._team_user() or {}).get("id")
+        head = ctk.CTkFrame(top, fg_color="transparent")
+        head.pack(fill="x", padx=24, pady=(18, 4))
+        self.label(head, "Изменить заказ" if f["order_id"] else "Новый заказ", size=26, weight="bold").pack(side="left")
+        ctk.CTkButton(head, text="✕", width=44, height=44, corner_radius=22, fg_color=CARD, hover_color=BTN_HOVER,
+                      text_color=TEXT, font=ctk.CTkFont(size=16), command=self._to_close_form).pack(side="right")
+
+        box = self._to_field(scroll, "Кто заказал", f["errors"].get("client"))
+        clients = [c for c in snap.get("clients") or [] if not c.get("archived") or c.get("id") == f["client_id"]]
+        items = [(c["name"], c["id"] == f["client_id"],
+                  lambda i=c["id"]: self._to_form_set(client_id=i, errors={})) for c in clients]
+        items.append(("+ заказчик", f["adding_client"], lambda: self._to_form_set(adding_client=not f["adding_client"])))
+        self._to_chips(box, items)
+        if f["adding_client"]:
+            add = ctk.CTkFrame(box, fg_color="transparent")
+            add.pack(fill="x", pady=(6, 0))
+            e = ctk.CTkEntry(add, height=40, font=ctk.CTkFont(size=14), placeholder_text="Имя заказчика")
+            e.pack(side="left", fill="x", expand=True)
+            if f["new_client"]:
+                e.insert(0, f["new_client"])
+            self._fix_paste(e)
+            e.bind("<KeyRelease>", lambda ev: f.update(new_client=e.get()))
+            e.bind("<Return>", lambda ev: self._to_add_client(e.get()))
+            self.button(add, "Добавить", lambda: self._to_add_client(e.get()), color=BTN, hover=BTN_HOVER,
+                        width=110).pack(side="left", padx=(8, 0))
+            e.focus_set()
+
+        box = self._to_field(scroll, "Сколько видео")
+        step = ctk.CTkFrame(box, fg_color="transparent")
+        step.pack(anchor="w")
+        ctk.CTkButton(step, text="−", width=52, height=52, corner_radius=16, fg_color=CARD, hover_color=BTN_HOVER,
+                      text_color=TEXT, font=ctk.CTkFont(size=22, weight="bold"),
+                      command=lambda: self._to_form_set(count=max(1, f["count"] - 1))).pack(side="left")
+        ctk.CTkLabel(step, text=str(f["count"]), width=110, height=52, corner_radius=16, fg_color=TEAM_ACCENT,
+                     text_color="white", font=ctk.CTkFont(size=28, weight="bold")).pack(side="left", padx=8)
+        ctk.CTkButton(step, text="+", width=52, height=52, corner_radius=16, fg_color=CARD, hover_color=BTN_HOVER,
+                      text_color=TEXT, font=ctk.CTkFont(size=22, weight="bold"),
+                      command=lambda: self._to_form_set(count=min(10000, f["count"] + 1))).pack(side="left")
+
+        box = self._to_field(scroll, "Кто делает", f["errors"].get("assignee"))
+        tiles = ctk.CTkFrame(box, fg_color="transparent")
+        tiles.pack(anchor="w")
+        for m in [m for m in snap.get("members") or [] if not m.get("archived")]:
+            on = m["id"] == f["assignee_id"]
+            t = ctk.CTkButton(tiles, text=("Я" if m["id"] == me else m["name"]), width=120, height=48,
+                              corner_radius=14, fg_color=TEAM_ACCENT if on else CARD,
+                              hover_color=TEAM_ACCENT_HOVER if on else BTN_HOVER, text_color="white" if on else TEXT,
+                              font=ctk.CTkFont(size=13, weight="bold"),
+                              command=lambda i=m["id"]: self._to_form_set(assignee_id=i))
+            t.pack(side="left", padx=(0, 6))
+
+        box = self._to_field(scroll, "Срок")
+        today = snap.get("today") or time.strftime("%Y-%m-%d")
+        import datetime as _dt
+        t0 = _team_date(today) or _dt.date.today()
+        tomorrow = (t0 + _dt.timedelta(days=1)).isoformat()
+        custom = f["due"] if f["due"] not in (None, today, tomorrow) else None
+        self._to_chips(box, [
+            ("Сегодня", f["due"] == today, lambda: self._to_form_set(due=today)),
+            ("Завтра", f["due"] == tomorrow, lambda: self._to_form_set(due=tomorrow)),
+            (team_short_date(custom) if custom else "Дата…", bool(custom),
+             lambda: self._team_pick_date(f["due"] or tomorrow, lambda d: self._to_form_set(due=d))),
+            ("Без срока", f["due"] is None, lambda: self._to_form_set(due=None)),
+        ])
+
+        box = self._to_field(scroll, "Что нужно")
+        note = ctk.CTkEntry(box, height=40, font=ctk.CTkFont(size=14), placeholder_text="Необязательно")
+        note.pack(fill="x")
+        if f["note"]:
+            note.insert(0, f["note"])
+        self._fix_paste(note)
+        note.bind("<KeyRelease>", lambda ev: self._to_note_changed(note.get()))
+        to["note_entry"] = note        # при «Создать» текст берётся прямо из поля (вставка мышью без клавиш)
+        ctk.CTkFrame(scroll, fg_color="transparent", height=16).pack()
+
+    def _to_note_changed(self, text):
+        self._to["form"]["note"] = text[:500]
+        self._to_draw_bottom()       # строка-итог внизу; поле ввода не перерисовываем
+
+    def _to_draw_form_bottom(self, bottom):
+        f = self._to["form"]
+        snap = self._team_snap or {}
+        me = (self._team_user() or {}).get("id")
+        client = next((c["name"] for c in snap.get("clients") or [] if c["id"] == f["client_id"]), None)
+        member = next((m for m in snap.get("members") or [] if m["id"] == f["assignee_id"]), None)
+        self.label(bottom, team_order_summary(client or "Кто заказал?", f["count"], member, me, f["due"]),
+                   size=13, color=MUTED).pack(anchor="w", padx=24, pady=(10, 6))
+        btn = ctk.CTkButton(bottom, text=("Сохраняю…" if f["saving"] else
+                                          "Сохранить" if f["order_id"] else "Создать заказ"),
+                            height=50, corner_radius=16, fg_color=TEAM_ACCENT, hover_color=TEAM_ACCENT_HOVER,
+                            text_color="white", font=ctk.CTkFont(size=16, weight="bold"), command=self._to_submit)
+        btn.pack(fill="x", padx=20, pady=(0, 14))
+        if f["saving"]:
+            btn.configure(state="disabled")
+
+    def _to_add_client(self, name):
+        name = " ".join((name or "").split())
+        f = self._to["form"]
+        if not name:
+            self._to_form_set(errors={"client": "Введи имя заказчика."})
+            return
+
+        def ok(client):
+            if isinstance(client, dict):
+                snap = self._team_snap or {}
+                if all(c["id"] != client["id"] for c in snap.get("clients") or []):
+                    snap.setdefault("clients", []).append(client)
+                f.update(client_id=client["id"], adding_client=False, new_client="", errors={})
+            self._team_orders_load()
+
+        self._team_call(lambda c: c.add_client(name), ok,
+                        lambda e: f.update(errors={"client": str(e)}), busy=False)
+
+    def _to_submit(self):
+        f = self._to["form"]
+        if f["saving"]:
+            return
+        note_entry = self._to.get("note_entry")
+        if note_entry is not None and note_entry.winfo_exists():
+            f["note"] = note_entry.get()[:500]
+        errors = {}
+        if not f["client_id"]:
+            errors["client"] = "Выбери, кто заказал." if not f["adding_client"] else "Нажми «Добавить» рядом с именем."
+        if not f["assignee_id"] and not (f["order_id"] and not f["orig"]["assignee_id"]):
+            errors["assignee"] = "Выбери, кто делает."
+        if errors:
+            self._to_form_set(errors=errors)
+            return
+        f.update(saving=True, errors={})
+        self._team_rerender()
+        args = dict(client_id=f["client_id"], count=f["count"], assignee_id=f["assignee_id"],
+                    due_date=f["due"], note=f["note"].strip())
+        editing = f["order_id"]
+        if editing:
+            o = f["orig"]
+            was = dict(client_id=o["client_id"], count=o["count"], assignee_id=o["assignee_id"], due_date=o["due"],
+                       note=(o["note"] or "").strip())
+            args = {k: v for k, v in args.items() if v != was[k]}
+            if not args:
+                self._to_close_form()
+                return self._to_toast("Без изменений")
+
+        def call(c):
+            if editing:
+                return c.update_order(editing, **args)
+            return c.create_order(args["client_id"], args["count"], args["assignee_id"], args["due_date"],
+                                  args["note"])
+
+        def ok(order):
+            self._to_close_form()
+            if editing:
+                self._to_toast("Заказ изменён")
+            elif isinstance(order, dict):
+                oid, client = order.get("id"), order.get("client_name", "")
+                self._to_toast(f"Заказ {client} создан", undo=lambda: self._team_call(
+                    lambda c: c.set_order_deleted(oid, True),
+                    lambda _r: (self._to_toast("Заказ убран"), self._team_orders_load()),
+                    self._to_action_error, busy=False))
+            self._team_orders_load()
+
+        def err(e):
+            f.update(saving=False, errors={"client": str(e)})
+
+        self._team_call(call, ok, err, busy=False)
+
+    def _team_pick_date(self, initial, on_pick):
+        """Маленький календарь: месяц, стрелки, дни. Выбор дня закрывает окно."""
+        import calendar
+        import datetime as _dt
+        start = _team_date(initial) or _dt.date.today()
+        win = ctk.CTkToplevel(self)
+        win.title("Срок")
+        win.resizable(False, False)
+        win.transient(self)
+        state = {"y": start.year, "m": start.month}
+        body = ctk.CTkFrame(win, fg_color=PANEL)
+        body.pack(fill="both", expand=True)
+
+        def draw():
+            self._to_clear(body)
+            head = ctk.CTkFrame(body, fg_color="transparent")
+            head.pack(fill="x", padx=10, pady=(10, 4))
+            ctk.CTkButton(head, text="‹", width=36, height=32, fg_color=BTN, hover_color=BTN_HOVER,
+                          command=lambda: shift(-1)).pack(side="left")
+            self.label(head, f"{('Январь Февраль Март Апрель Май Июнь Июль Август Сентябрь Октябрь Ноябрь Декабрь').split()[state['m'] - 1]} {state['y']}",
+                       size=14, weight="bold").pack(side="left", expand=True)
+            ctk.CTkButton(head, text="›", width=36, height=32, fg_color=BTN, hover_color=BTN_HOVER,
+                          command=lambda: shift(1)).pack(side="right")
+            grid = ctk.CTkFrame(body, fg_color="transparent")
+            grid.pack(padx=10, pady=(0, 10))
+            for col, wd in enumerate(("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")):
+                self.label(grid, wd, size=11, color=MUTED).grid(row=0, column=col, padx=2)
+            for r, week in enumerate(calendar.Calendar(0).monthdayscalendar(state["y"], state["m"]), 1):
+                for col, day in enumerate(week):
+                    if not day:
+                        continue
+                    d = _dt.date(state["y"], state["m"], day)
+                    on = d == start
+                    ctk.CTkButton(grid, text=str(day), width=40, height=36, corner_radius=10,
+                                  fg_color=TEAM_ACCENT if on else CARD, hover_color=BTN_HOVER, text_color=TEXT,
+                                  command=lambda d=d: pick(d)).grid(row=r, column=col, padx=2, pady=2)
+
+        def shift(delta):
+            m = state["m"] + delta
+            state["y"], state["m"] = state["y"] + (m - 1) // 12, (m - 1) % 12 + 1
+            draw()
+
+        def pick(d):
+            win.destroy()
+            on_pick(d.isoformat())
+
+        draw()
+        win.after(50, win.grab_set)
+
+    # ── Команда → Оплаты сервисов (только доллары) ───────────────────────────────
+    def show_team_payments_panel(self):
+        pin = self._start_panel_pinned("team_payments")
+        if pin is None:
+            self._team_pay_load()
+            return
+        self._enable_mousewheel(pin["scroll"])
+        self._tp = {"pin": pin, "drawn": None, "month": None, "form": None, "toast": None, "toast_job": None,
+                    "loading": False, "error": None, "confirm": None}
+        self._register_renderer("team_payments", self._render_team_payments)
+        self._team_pay_load()
+
+    def _team_pay_load(self, quiet=True):
+        tp = getattr(self, "_tp", None)
+        if tp is None or not self._team_ready() or tp["loading"]:
+            return
+        tp["loading"] = True
+        if not quiet or self._team_pay_snap is None:
+            self._team_rerender()
+
+        def ok(snap):
+            tp["loading"], tp["error"] = False, None
+            if isinstance(snap, dict):
+                self._team_pay_snap = snap
+
+        def err(e):
+            tp["loading"], tp["error"] = False, str(e)
+
+        self._team_call(lambda c: c.payments(), ok, err, busy=False)
+
+    def _tp_month(self):
+        tp, snap = self._tp, self._team_pay_snap or {}
+        today = snap.get("today") or time.strftime("%Y-%m-%d")
+        return tp["month"] or today[:7], today
+
+    def _tp_pref(self, key, default):
+        return self._panel_state_get("team_payments", key, default)
+
+    def _render_team_payments(self):
+        tp = getattr(self, "_tp", None)
+        if tp is None or not tp["pin"]["scroll"].winfo_exists():
+            return
+        if not self._team_ready():
+            key = ("login", bool(self._team.get("token")))
+        elif tp["form"] is not None:
+            snap = self._team_pay_snap or {}
+            key = ("form", repr({k: v for k, v in tp["form"].items() if k not in ("amount", "note", "new_service")}),
+                   repr(snap.get("services")), repr(snap.get("members")))
+        elif self._team_pay_snap is None:
+            key = ("loading", tp["error"], tp["loading"])
+        else:
+            ym, today = self._tp_month()
+            key = ("main", ym, today, repr(self._team_pay_snap.get("payments")), repr(self._team_pay_snap.get("services")),
+                   self._tp_pref("tab", "services"), self._tp_pref("compact", False), tp["error"], tp["confirm"],
+                   self._team_sync_note())
+        if key != tp["drawn"]:
+            tp["drawn"] = key
+            top, scroll = tp["pin"]["top"], tp["pin"]["scroll"]
+            self._to_clear(top)
+            self._to_clear(scroll)
+            if key[0] == "login":
+                body = self._team_card(scroll, "Оплаты команды", "Чтобы видеть оплаты, войди в аккаунт команды."
+                                       if not self._team.get("token") else "Сначала смени временный пароль.")
+                self.button(body, "Открыть «Аккаунт»", self.show_team_panel, color=BTN_OK, hover=BTN_OK_HOVER,
+                            width=200).pack(anchor="w")
+            elif key[0] == "loading":
+                if tp["error"]:
+                    body = self._team_card(scroll, "Не удалось загрузить оплаты", tp["error"])
+                    self.button(body, "Повторить", lambda: self._team_pay_load(quiet=False), color=BTN,
+                                hover=BTN_HOVER, width=140).pack(anchor="w")
+                else:
+                    self.label(scroll, "Загружаю оплаты…", size=14, color=MUTED).pack(anchor="w", padx=24, pady=24)
+            elif key[0] == "form":
+                self._tp_draw_form(top, scroll)
+            else:
+                self._tp_draw_main(top, scroll)
+        self._tp_draw_bottom()
+
+    # — главный вид —
+    def _tp_draw_main(self, top, scroll):
+        tp, snap = self._tp, self._team_pay_snap
+        ym, today = self._tp_month()
+        md = team_payments_month(snap, ym, today)
+        compact = bool(self._tp_pref("compact", False))
+        tab = self._tp_pref("tab", "services")
+        month_gen = TEAM_MONTHS_NOM[int(ym[5:7]) - 1]
+
+        head = ctk.CTkFrame(top, fg_color="transparent")
+        head.pack(fill="x", padx=24, pady=(16, 6))
+        nav = ctk.CTkFrame(head, fg_color="transparent")
+        nav.pack(side="left")
+        arrow = dict(width=40, height=40, corner_radius=20, fg_color=CARD, hover_color=BTN_HOVER, text_color=TEXT,
+                     font=ctk.CTkFont(size=18, weight="bold"))
+        ctk.CTkButton(nav, text="‹", command=lambda: self._tp_set_month(team_shift_month(ym, -1)), **arrow).pack(side="left")
+        self.label(nav, team_month_title(ym, today[:7]), size=24, weight="bold").pack(side="left", padx=12)
+        nxt = ctk.CTkButton(nav, text="›", command=lambda: self._tp_set_month(team_shift_month(ym, 1)), **arrow)
+        nxt.pack(side="left")
+        if ym >= team_shift_month(today[:7], 1):
+            nxt.configure(state="disabled")
+        ctk.CTkButton(head, text="+", width=44, height=44, corner_radius=22, fg_color=TEAM_ACCENT,
+                      hover_color=TEAM_ACCENT_HOVER, text_color="white", font=ctk.CTkFont(size=24, weight="bold"),
+                      command=lambda: self._tp_open_new()).pack(side="right")
+        mini = ctk.CTkButton(head, text="⤢" if compact else "⤡", width=44, height=44, corner_radius=22, fg_color=CARD,
+                             hover_color=BTN_HOVER, text_color=TEXT, font=ctk.CTkFont(size=18),
+                             command=lambda: self._tp_set_pref(compact=not compact))
+        mini.pack(side="right", padx=(0, 8))
+        HoverTip(mini, "Развернуть" if compact else "Компактный вид")
+
+        for msg in (tp["error"], self._team_sync_note()):
+            if msg:
+                lbl = self.label(scroll, msg, size=12, color="#f87171")
+                lbl.configure(wraplength=460)
+                lbl.pack(anchor="w", padx=24, pady=(0, 6))
+        if compact:
+            self._tp_draw_mini(scroll, md, month_gen, today)
+            return
+        self._tp_draw_hero(scroll, md, month_gen)
+        seg = ctk.CTkFrame(scroll, fg_color=PANEL, corner_radius=14)
+        seg.pack(fill="x", padx=24, pady=(4, 10))
+        seg.grid_columnconfigure((0, 1), weight=1, uniform="seg")
+        for col, (text, value) in enumerate((("Сервисы", "services"), ("История", "history"))):
+            on = tab == value
+            ctk.CTkButton(seg, text=text, height=40, corner_radius=12, fg_color=BTN_HOVER if on else "transparent",
+                          hover_color=BTN_HOVER, text_color=TEXT if on else MUTED, font=ctk.CTkFont(size=14, weight="bold"),
+                          command=lambda v=value: self._tp_set_pref(tab=v)).grid(row=0, column=col, sticky="ew",
+                                                                                padx=4, pady=4)
+        if tab == "history":
+            self._tp_draw_history(scroll, md, month_gen, today)
+        else:
+            self._tp_draw_services(scroll, md, month_gen, today)
+
+    def _tp_bar(self, parent, parts, height=10):
+        """Полоска из долей: parts — [(вес, цвет)]. Пусто — серая полоса."""
+        bar = ctk.CTkFrame(parent, fg_color="transparent", height=height)
+        bar.pack(fill="x", pady=(10, 8))
+        parts = [(w, c) for w, c in parts if w > 0]
+        if not parts:
+            parts = [(1, "#6F84F7")]
+        total = sum(w for w, _ in parts)
+        for i, (w, c) in enumerate(parts):
+            bar.grid_columnconfigure(i, weight=max(1, int(w / total * 1000)))
+            ctk.CTkFrame(bar, fg_color=c, height=height, corner_radius=height // 2).grid(
+                row=0, column=i, sticky="ew", padx=1)
+        return bar
+
+    def _tp_draw_hero(self, parent, md, month_gen):
+        hero = ctk.CTkFrame(parent, fg_color=TEAM_ACCENT, corner_radius=24)
+        hero.pack(fill="x", padx=20, pady=(4, 10))
+        inner = ctk.CTkFrame(hero, fg_color="transparent")
+        inner.pack(fill="x", padx=20, pady=16)
+        row = ctk.CTkFrame(inner, fg_color="transparent")
+        row.pack(fill="x")
+        texts = ctk.CTkFrame(row, fg_color="transparent")
+        texts.pack(side="left")
+        self.label(texts, f"Потрачено за {month_gen}", size=13, color="#E4E9FF").pack(anchor="w")
+        self.label(texts, team_money(md["spent"]), size=36, weight="bold", color="white").pack(anchor="w")
+        if md["topups"]:
+            ctk.CTkLabel(row, text=f"{md['topups']} {team_plural(md['topups'], 'докупка', 'докупки', 'докупок')}",
+                         fg_color="#6F84F7", text_color="white", corner_radius=12, height=28,
+                         font=ctk.CTkFont(size=12, weight="bold")).pack(side="right", anchor="n", ipadx=8)
+        parts = [(r["sum"], "#FFFFFF") for r in md["rows"] if r["sum"] > 0] + [(md["approx"], "#9FB0FA")]
+        self._tp_bar(inner, parts)
+        foot = ctk.CTkFrame(inner, fg_color="transparent")
+        foot.pack(fill="x")
+        if md["paid"] or md["pend"]:
+            left = ("Всё оплачено" if not md["pend"] else f"Ещё к оплате ≈ {team_money(md['approx'])}" if md["approx"]
+                    else "Ещё к оплате: сумма ?")      # не «≈ $0», когда все ожидаемые без суммы
+        else:
+            left = "Пока нет оплат"
+        n = len(md["paid"])
+        right = (f"+{md['unknown']} без суммы" if md["unknown"] else
+                 f"{n} {team_plural(n, 'оплата', 'оплаты', 'оплат')}" if n else "")
+        self.label(foot, left, size=13, weight="bold", color="white").pack(side="left")
+        self.label(foot, right, size=13, color="#E4E9FF").pack(side="right")
+
+    def _tp_draw_services(self, parent, md, month_gen, today):
+        if not md["rows"]:
+            body = self._team_card(parent, "Начнём с сервисов",
+                                   "Добавь первую оплату кнопкой «+» — сервис запишется сам.")
+            self.button(body, "Новая оплата", self._tp_open_new, color=BTN_OK, hover=BTN_OK_HOVER,
+                        width=170).pack(anchor="w")
+            return
+        box = ctk.CTkFrame(parent, fg_color=PANEL, corner_radius=20)
+        box.pack(fill="x", padx=20, pady=(0, 16))
+        for r in md["rows"]:
+            sub, sub_warn, amount, dim, tag, tag_warn = team_service_line(r, today, month_gen)
+            line = ctk.CTkFrame(box, fg_color="transparent", cursor="hand2")
+            line.pack(fill="x", padx=14, pady=6)
+            warn_only = r["pend"] and not r["paid"]
+            ctk.CTkLabel(line, text=team_initials(r["name"])[:1], width=40, height=40, corner_radius=12,
+                         fg_color=TEAM_WARN_BG if warn_only else CARD,
+                         text_color=TEAM_WARN_FG if warn_only else (MUTED if not r["paid"] else TEXT),
+                         font=ctk.CTkFont(size=15, weight="bold")).pack(side="left")
+            info = ctk.CTkFrame(line, fg_color="transparent")
+            info.pack(side="left", fill="x", expand=True, padx=10)
+            self.label(info, r["name"], size=14, weight="bold").pack(anchor="w")
+            self.label(info, sub, size=12, color=TEAM_WARN_FG if sub_warn else MUTED).pack(anchor="w")
+            right = ctk.CTkFrame(line, fg_color="transparent")
+            right.pack(side="right")
+            self.label(right, amount, size=15, weight="bold", color=MUTED if dim else TEXT).pack(anchor="e")
+            if tag:
+                if tag_warn:
+                    ctk.CTkLabel(right, text=tag, fg_color=TEAM_WARN_BG, text_color=TEAM_WARN_FG, corner_radius=10,
+                                 height=22, font=ctk.CTkFont(size=11, weight="bold")).pack(anchor="e", ipadx=6)
+                else:
+                    self.label(right, tag, size=11, color=MUTED).pack(anchor="e")
+            for w in [line, info, right] + list(info.winfo_children()) + list(right.winfo_children()) + \
+                    [line.winfo_children()[0]]:
+                w.bind("<Button-1>", lambda e, row=r: self._tp_service_click(row))
+
+    def _tp_service_click(self, row):
+        if row["pend"] and not row["paid"]:
+            self._tp_open_mark_paid(sorted(row["pend"], key=lambda p: p.get("date") or "")[0])
+        else:
+            self._tp_open_new(service_id=row["id"], kind="topup" if row["paid"] else "new")
+
+    def _tp_draw_history(self, parent, md, month_gen, today):
+        if not md["days"]:
+            self.label(parent, f"За {month_gen} записей нет.", size=14, color=MUTED).pack(anchor="w", padx=24, pady=14)
+            return
+        for day, items in md["days"]:
+            self.label(parent, team_short_date(day) + (" · сегодня" if day == today else ""), size=13,
+                       weight="bold", color=MUTED).pack(anchor="w", padx=26, pady=(10, 4))
+            box = ctk.CTkFrame(parent, fg_color=PANEL, corner_radius=18)
+            box.pack(fill="x", padx=20)
+            for p in items:
+                pending = p.get("status") == "pending"
+                svc = p.get("service_name") or "Сервис удалён"
+                if pending:
+                    title = f"Ожидается — {svc}"
+                    sub = " · ".join(x for x in ("срок оплаты", p.get("member_name"), p.get("note")) if x)
+                    amount = f"≈ {team_money(p['amount'])}" if p.get("amount") else "сумма ?"
+                else:
+                    title = f"{'Докупка' if p.get('kind') == 'topup' else 'Оплата'} — {svc}"
+                    sub = " · ".join(x for x in (p.get("member_name"), p.get("note")) if x)
+                    amount = team_money(p.get("amount"))
+                line = ctk.CTkFrame(box, fg_color="transparent")
+                line.pack(fill="x", padx=14, pady=6)
+                ctk.CTkLabel(line, text=team_initials(svc)[:1], width=36, height=36, corner_radius=10,
+                             fg_color=TEAM_WARN_BG if pending else CARD, text_color=TEAM_WARN_FG if pending else TEXT,
+                             font=ctk.CTkFont(size=14, weight="bold")).pack(side="left")
+                info = ctk.CTkFrame(line, fg_color="transparent")
+                info.pack(side="left", fill="x", expand=True, padx=10)
+                self.label(info, title, size=13, weight="bold").pack(anchor="w")
+                if sub:
+                    s = self.label(info, sub, size=11, color=MUTED)
+                    s.configure(wraplength=320)
+                    s.pack(anchor="w")
+                on = self._tp["confirm"] == p["id"]
+                ctk.CTkButton(line, text="Удалить?" if on else "✕", width=90 if on else 34, height=30, corner_radius=10,
+                              fg_color=BTN_DANGER if on else "transparent", hover_color=BTN_DANGER_HOVER if on else BTN_HOVER,
+                              text_color="white" if on else MUTED,
+                              command=lambda pay=p: self._tp_delete_click(pay)).pack(side="right", padx=(8, 0))
+                self.label(line, amount, size=14, weight="bold", color=MUTED if pending else TEXT).pack(side="right")
+                open_form = self._tp_open_mark_paid if pending else self._tp_open_edit   # нажатие на запись
+                for w in (line, info, *info.winfo_children()):
+                    w.bind("<Button-1>", lambda e, pay=p, fn=open_form: fn(pay))
+            ctk.CTkFrame(box, fg_color="transparent", height=4).pack()
+
+    def _tp_draw_mini(self, parent, md, month_gen, today):
+        row = ctk.CTkFrame(parent, fg_color="transparent")
+        row.pack(fill="x", padx=20, pady=(4, 10))
+        row.grid_columnconfigure(0, weight=3, uniform="mini")
+        row.grid_columnconfigure(1, weight=2, uniform="mini")
+        left = ctk.CTkFrame(row, fg_color=TEAM_ACCENT, corner_radius=20)
+        left.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+        self.label(left, f"Потрачено за {month_gen}", size=12, color="#E4E9FF").pack(anchor="w", padx=14, pady=(12, 0))
+        self.label(left, team_money(md["spent"]), size=28, weight="bold", color="white").pack(anchor="w", padx=14)
+        inner = ctk.CTkFrame(left, fg_color="transparent")
+        inner.pack(fill="x", padx=14)
+        self._tp_bar(inner, [(md["spent"], "#FFFFFF"), (md["approx"], "#9FB0FA")], height=6)
+        if not md["pend"]:
+            tail = "всё оплачено"
+        elif md["approx"]:
+            tail = f"ещё ≈ {team_money(md['approx'])}" + (f" + {md['unknown']} без суммы" if md["unknown"] else "")
+        else:
+            tail = f"ещё {md['unknown']} без суммы"
+        if md["topups"]:
+            tail += f" · {md['topups']} {team_plural(md['topups'], 'докупка', 'докупки', 'докупок')}"
+        self.label(left, tail, size=11, color="white").pack(anchor="w", padx=14, pady=(0, 12))
+        nxt = md["next"]
+        box = ctk.CTkFrame(row, fg_color=TEAM_WARN_BG if nxt else CARD, corner_radius=20,
+                           cursor="hand2" if nxt else "arrow")
+        box.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+        if nxt:
+            parts = [self.label(box, "СКОРО СРОК", size=11, weight="bold", color=TEAM_WARN_FG),
+                     self.label(box, nxt.get("service_name") or "—", size=14, weight="bold"),
+                     self.label(box, f"{team_short_date(nxt.get('date'))} · " +
+                                (f"≈ {team_money(nxt['amount'])}" if nxt.get("amount") else "сумма ?"),
+                                size=12, color=TEAM_WARN_FG)]
+            for i, w in enumerate(parts):
+                w.pack(anchor="w", padx=14, pady=(12 if i == 0 else 0, 12 if i == 2 else 0))
+            for w in (box, *parts):
+                w.bind("<Button-1>", lambda e, p=nxt: self._tp_open_mark_paid(p))
+        else:
+            self.label(box, "СРОКИ", size=11, weight="bold", color=MUTED).pack(anchor="w", padx=14, pady=(12, 0))
+            self.label(box, "Ничего не ждёт оплаты", size=13, color=MUTED).pack(anchor="w", padx=14, pady=(0, 12))
+
+    def _tp_set_month(self, ym):
+        self._tp["month"] = ym
+        self._team_rerender()
+
+    def _tp_set_pref(self, **fields):
+        self._panel_state_set("team_payments", **fields)
+        self._tp["confirm"] = None
+        self._team_rerender()
+
+    # — плашка —
+    def _tp_toast(self, text, undo=None, error=False):
+        tp = self._tp
+        if tp.get("toast_job"):
+            self.after_cancel(tp["toast_job"])
+        tp["toast"] = {"text": text, "undo": undo, "error": error}
+        tp["toast_job"] = self.after(TEAM_UNDO_SEC * 1000, self._tp_toast_hide)
+        self._tp_draw_bottom()
+
+    def _tp_toast_hide(self):
+        self._tp["toast"], self._tp["toast_job"] = None, None
+        self._tp_draw_bottom()
+
+    def _tp_draw_bottom(self):
+        tp = getattr(self, "_tp", None)
+        if tp is None or not tp["pin"]["bottom"].winfo_exists():
+            return
+        bottom = tp["pin"]["bottom"]
+        form_mode = tp["form"] is not None and self._team_ready()
+        state = ("form", repr(tp["form"])) if form_mode else repr(tp["toast"])
+        if getattr(bottom, "_drawn", None) == state:
+            return
+        bottom._drawn = state
+        self._to_clear(bottom)
+        if form_mode:
+            f = tp["form"]
+            if f.get("error"):
+                self.label(bottom, f["error"], size=13, color="#f87171").pack(anchor="w", padx=24, pady=(10, 0))
+            btn = ctk.CTkButton(bottom, text="Сохраняю…" if f["saving"] else self._tp_submit_text(f), height=50,
+                                corner_radius=16, fg_color=TEAM_ACCENT, hover_color=TEAM_ACCENT_HOVER, text_color="white",
+                                font=ctk.CTkFont(size=16, weight="bold"), command=self._tp_submit)
+            btn.pack(fill="x", padx=20, pady=(10, 6 if f["type"] == "mark" else 14))
+            if f["saving"]:
+                btn.configure(state="disabled")
+            if f["type"] == "mark":
+                ctk.CTkButton(bottom, text="Это другая оплата, добавить отдельно", height=40, corner_radius=14,
+                              fg_color=CARD, hover_color=BTN_HOVER, text_color=TEXT,
+                              command=lambda: self._tp_open_new(service_id=f["service_id"])).pack(
+                    fill="x", padx=20, pady=(0, 14))
+            return
+        t = tp["toast"]
+        if not t:
+            return
+        bar = ctk.CTkFrame(bottom, fg_color="#3a1f1f" if t["error"] else "#2C313B", corner_radius=14)
+        bar.pack(fill="x", padx=20, pady=10)
+        lbl = self.label(bar, t["text"], size=13, color="#fca5a5" if t["error"] else TEXT)
+        lbl.configure(wraplength=360)
+        lbl.pack(side="left", padx=14, pady=10)
+        if t["undo"]:
+            def run(fn=t["undo"]):
+                self._tp_toast_hide()
+                fn()
+            ctk.CTkButton(bar, text="Отменить", width=110, height=34, corner_radius=10, fg_color="transparent",
+                          hover_color=BTN_HOVER, text_color="#B4C3FF", font=ctk.CTkFont(size=13, weight="bold"),
+                          command=run).pack(side="right", padx=8)
+
+    def _tp_error(self, e):
+        self._tp_toast(str(e), error=True)
+        self._team_pay_load()
+
+    # — удаление из «Истории»: «✕» → «Удалить?» → удалено, «Отменить» —
+    def _tp_delete_click(self, pay):
+        tp = self._tp
+        if tp["confirm"] != pay["id"]:
+            tp["confirm"] = pay["id"]
+            self._team_rerender()
+            return
+        tp["confirm"] = None
+        name = pay.get("service_name") or "оплата"
+
+        def ok(_r):
+            self._tp_toast(f"Запись «{name}» удалена", undo=lambda: self._team_call(
+                lambda c: c.set_payment_deleted(pay["id"], False),
+                lambda _r: (self._tp_toast("Запись возвращена"), self._team_pay_load()), self._tp_error, busy=False))
+            self._team_pay_load()
+
+        self._team_call(lambda c: c.set_payment_deleted(pay["id"], True), ok, self._tp_error, busy=False)
+
+    # — формы —
+    def _tp_open_new(self, service_id=None, kind="new"):
+        today = (self._team_pay_snap or {}).get("today") or time.strftime("%Y-%m-%d")
+        self._tp["form"] = {"type": "new", "kind": kind, "service_id": service_id, "member_id": (self._team_user() or {}).get("id"),
+                            "date": today, "amount": "", "note": "", "adding_service": False, "new_service": "",
+                            "error": None, "saving": False}
+        self._tp["confirm"] = None
+        self._team_rerender()
+
+    def _tp_open_mark_paid(self, pay):
+        today = (self._team_pay_snap or {}).get("today") or time.strftime("%Y-%m-%d")
+        self._tp["form"] = {"type": "mark", "payment": pay, "service_id": pay.get("service_id"),
+                            "member_id": pay.get("member_id") or (self._team_user() or {}).get("id"), "date": today,
+                            "amount": (f"{pay['amount']:g}" if pay.get("amount") else ""), "note": "",
+                            "error": None, "saving": False}
+        self._team_rerender()
+
+    def _tp_open_edit(self, pay):
+        """Правка сохранённой оплаты: сумма, вид, сервис, кто оплатил, дата, комментарий."""
+        self._tp["form"] = {"type": "edit", "payment": pay, "kind": pay.get("kind") or "new",
+                            "service_id": pay.get("service_id"), "member_id": pay.get("member_id"),
+                            "date": pay.get("date"), "amount": (f"{pay['amount']:g}" if pay.get("amount") else ""),
+                            "note": pay.get("note") or "", "adding_service": False, "new_service": "",
+                            "error": None, "saving": False}
+        self._tp["confirm"] = None
+        self._team_rerender()
+
+    def _tp_close_form(self):
+        self._tp["form"] = None
+        self._team_rerender()
+
+    def _tp_form_set(self, **fields):
+        f = self._tp["form"]
+        for key, entry_key in (("amount", "amount_entry"), ("note", "note_entry")):   # не терять вставленное мышью
+            e = self._tp.get(entry_key)
+            if e is not None and e.winfo_exists():
+                f[key] = e.get()
+        f.update(fields)
+        self._team_rerender()
+
+    def _tp_submit_text(self, f):
+        if f["type"] == "mark":
+            return "Отметить оплаченным"
+        if f["type"] == "edit":
+            return "Сохранить изменения"
+        return {"later": "Добавить в ожидаемые", "topup": "Сохранить докупку"}.get(f["kind"], "Сохранить оплату")
+
+    def _tp_draw_form(self, top, scroll):
+        f = self._tp["form"]
+        snap = self._team_pay_snap or {}
+        me = (self._team_user() or {}).get("id")
+        later = f["type"] == "new" and f["kind"] == "later"
+        head = ctk.CTkFrame(top, fg_color="transparent")
+        head.pack(fill="x", padx=24, pady=(18, 4))
+        title = ("Изменить оплату" if f["type"] == "edit" else
+                 f["payment"].get("service_name") if f["type"] == "mark" else "Новая запись")
+        self.label(head, title or "Оплата", size=26, weight="bold").pack(side="left")
+        ctk.CTkButton(head, text="✕", width=44, height=44, corner_radius=22, fg_color=CARD, hover_color=BTN_HOVER,
+                      text_color=TEXT, font=ctk.CTkFont(size=16), command=self._tp_close_form).pack(side="right")
+        if f["type"] == "mark":
+            p = f["payment"]
+            hint = self.label(scroll, f"Ожидалась оплата до {team_short_date(p.get('date'))}" +
+                              (f", примерно {team_money(p['amount'])}" if p.get("amount") else "") +
+                              ". Укажи, сколько заплатили на самом деле.", size=13, color=MUTED)
+            hint.configure(wraplength=480)
+            hint.pack(anchor="w", padx=24, pady=(6, 0))
+        else:
+            seg = ctk.CTkFrame(scroll, fg_color=PANEL, corner_radius=14)
+            seg.pack(fill="x", padx=24, pady=(8, 0))
+            seg.grid_columnconfigure((0, 1, 2), weight=1, uniform="kind")
+            kinds = (("Новая оплата", "new"), ("Докупка", "topup")) + (() if f["type"] == "edit" else
+                                                                         (("Сумма позже", "later"),))
+            for col, (text, value) in enumerate(kinds):
+                on = f["kind"] == value
+                ctk.CTkButton(seg, text=text, height=40, corner_radius=12, fg_color=BTN_HOVER if on else "transparent",
+                              hover_color=BTN_HOVER, text_color=TEXT if on else MUTED,
+                              font=ctk.CTkFont(size=13, weight="bold"),
+                              command=lambda v=value: self._tp_form_set(kind=v, error=None)).grid(
+                    row=0, column=col, sticky="ew", padx=4, pady=4)
+
+        box = self._to_field(scroll, "Фактическая сумма" if f["type"] == "mark" else
+                             "Примерная сумма · можно пусто" if later else "Сумма")
+        amt_row = ctk.CTkFrame(box, fg_color=CARD, corner_radius=16)
+        amt_row.pack(fill="x")
+        self.label(amt_row, "$", size=26, weight="bold", color=MUTED).pack(side="left", padx=(16, 4))
+        amt = ctk.CTkEntry(amt_row, height=52, border_width=0, fg_color=CARD, font=ctk.CTkFont(size=26, weight="bold"),
+                           placeholder_text="?" if later else "0")
+        amt.pack(side="left", fill="x", expand=True, padx=(0, 12))
+        if f["amount"]:
+            amt.insert(0, f["amount"])
+        self._fix_paste(amt)
+        amt.bind("<KeyRelease>", lambda ev: f.update(amount=amt.get()))
+        self._tp["amount_entry"] = amt
+
+        if f["type"] in ("new", "edit"):
+            box = self._to_field(scroll, "Сервис")
+            services = [s for s in snap.get("services") or [] if not s.get("archived") or s["id"] == f["service_id"]]
+            items = [(s["name"], s["id"] == f["service_id"], lambda i=s["id"]: self._tp_form_set(service_id=i, error=None))
+                     for s in services]
+            items.append(("+ сервис", f["adding_service"], lambda: self._tp_form_set(adding_service=not f["adding_service"])))
+            self._to_chips(box, items)
+            if f["adding_service"]:
+                add = ctk.CTkFrame(box, fg_color="transparent")
+                add.pack(fill="x", pady=(6, 0))
+                e = ctk.CTkEntry(add, height=40, font=ctk.CTkFont(size=14), placeholder_text="Название сервиса")
+                e.pack(side="left", fill="x", expand=True)
+                if f["new_service"]:
+                    e.insert(0, f["new_service"])
+                self._fix_paste(e)
+                e.bind("<KeyRelease>", lambda ev: f.update(new_service=e.get()))
+                e.bind("<Return>", lambda ev: self._tp_add_service(e.get()))
+                self.button(add, "Добавить", lambda: self._tp_add_service(e.get()), color=BTN, hover=BTN_HOVER,
+                            width=110).pack(side="left", padx=(8, 0))
+                e.focus_set()
+
+        box = self._to_field(scroll, "Кто оплатит · необязательно" if later else "Кто оплатил")
+        members = [m for m in snap.get("members") or [] if not m.get("archived")]
+        self._to_chips(box, [(("Я" if m["id"] == me else m["name"]), m["id"] == f["member_id"],
+                              lambda i=m["id"]: self._tp_form_set(
+                                  member_id=None if ((later or f["type"] == "edit") and f["member_id"] == i) else i))
+                             for m in members])
+
+        box = self._to_field(scroll, "Оплатить до" if later else "Дата оплаты")
+        today = snap.get("today") or time.strftime("%Y-%m-%d")
+        custom = f["date"] if f["date"] != today else None
+        self._to_chips(box, [
+            ("Сегодня", f["date"] == today, lambda: self._tp_form_set(date=today)),
+            (team_short_date(custom) if custom else "Дата…", bool(custom),
+             lambda: self._team_pick_date(f["date"], lambda d: self._tp_form_set(date=d))),
+        ])
+
+        if f["type"] in ("new", "edit"):
+            box = self._to_field(scroll, "Комментарий")
+            note = ctk.CTkEntry(box, height=40, font=ctk.CTkFont(size=14), placeholder_text="Например: продление на месяц")
+            note.pack(fill="x")
+            if f["note"]:
+                note.insert(0, f["note"])
+            self._fix_paste(note)
+            note.bind("<KeyRelease>", lambda ev: f.update(note=note.get()))
+            self._tp["note_entry"] = note
+        ctk.CTkFrame(scroll, fg_color="transparent", height=16).pack()
+        amt.focus_set()
+
+    def _tp_add_service(self, name):
+        name = " ".join((name or "").split())
+        f = self._tp["form"]
+        if not name:
+            self._tp_form_set(error="Введи название сервиса.")
+            return
+
+        def ok(svc):
+            if isinstance(svc, dict):
+                snap = self._team_pay_snap or {}
+                if all(s["id"] != svc["id"] for s in snap.get("services") or []):
+                    snap.setdefault("services", []).append(svc)
+                f.update(service_id=svc["id"], adding_service=False, new_service="", error=None)
+            self._team_pay_load()
+
+        self._team_call(lambda c: c.add_service(name), ok, lambda e: f.update(error=str(e)), busy=False)
+
+    @staticmethod
+    def _tp_parse_amount(text):
+        text = (text or "").strip().replace("$", "").replace(" ", "").replace(" ", "").replace(",", ".")
+        if not text:
+            return None
+        try:
+            value = float(text)
+        except ValueError:
+            return "bad"
+        return value if value > 0 else "bad"
+
+    def _tp_submit(self):
+        tp, f = self._tp, self._tp["form"]
+        if f["saving"]:
+            return
+        for key, entry_key in (("amount", "amount_entry"), ("note", "note_entry")):
+            e = tp.get(entry_key)
+            if e is not None and e.winfo_exists():
+                f[key] = e.get()
+        amount = self._tp_parse_amount(f["amount"])
+        later = f["type"] == "new" and f["kind"] == "later"
+        if amount == "bad":
+            return self._tp_form_set(error="Сумма — число больше нуля, например 19.99.")
+        if f["type"] in ("new", "edit") and not f["service_id"]:
+            return self._tp_form_set(error="Выбери сервис или добавь новый.")
+        if not later and amount is None:
+            return self._tp_form_set(error="Введи сумму оплаты.")
+        f.update(saving=True, error=None)
+        self._team_rerender()
+
+        if f["type"] == "mark":
+            p = f["payment"]
+            before = {"status": "pending", "amount": p.get("amount"), "date": p.get("date"), "member_id": p.get("member_id")}
+            call = lambda c: c.update_payment(p["id"], status="paid", amount=amount, date=f["date"],
+                                              member_id=f["member_id"])
+            undo_call = lambda c: c.update_payment(p["id"], **before)
+            done_text = f"{p.get('service_name') or 'Оплата'}: оплачено {team_money(amount)}"
+            undo_text = "Снова ожидается"
+        elif f["type"] == "edit":
+            p = f["payment"]
+            now_vals = dict(amount=amount, kind=f["kind"], service_id=f["service_id"], member_id=f["member_id"],
+                            date=f["date"], note=f["note"].strip())
+            was = dict(amount=p.get("amount"), kind=p.get("kind") or "new", service_id=p.get("service_id"),
+                       member_id=p.get("member_id"), date=p.get("date"), note=(p.get("note") or "").strip())
+            changed = {k: v for k, v in now_vals.items() if v != was[k]}
+            if not changed:
+                tp["form"] = None
+                return self._tp_toast("Без изменений")
+            before = {k: was[k] for k in changed}
+            call = lambda c: c.update_payment(p["id"], **changed)
+            undo_call = lambda c: c.update_payment(p["id"], **before)
+            done_text, undo_text = "Оплата изменена", "Изменение отменено"
+        else:
+            fields = dict(amount=amount, date=f["date"], kind="new" if later else f["kind"],
+                          status="pending" if later else "paid", note=f["note"].strip(), service_id=f["service_id"])
+            if f["member_id"]:
+                fields["member_id"] = f["member_id"]
+            call = lambda c: c.create_payment(**fields)
+            undo_call, undo_text = None, None
+            done_text = {"later": "Добавлено в ожидаемые", "topup": "Докупка сохранена"}.get(f["kind"], "Оплата сохранена")
+
+        def ok(pay):
+            tp["form"] = None
+            if isinstance(pay, dict) and f["type"] in ("new", "edit"):
+                tp["month"] = (pay.get("date") or "")[:7] or tp["month"]
+            if isinstance(pay, dict) and f["type"] == "new":
+                tp["month"] = (pay.get("date") or "")[:7] or tp["month"]
+                undo = lambda: self._team_call(lambda c: c.set_payment_deleted(pay["id"], True),
+                                               lambda _r: (self._tp_toast("Запись убрана"), self._team_pay_load()),
+                                               self._tp_error, busy=False)
+            else:
+                undo = lambda: self._team_call(undo_call, lambda _r: (self._tp_toast(undo_text),
+                                                                      self._team_pay_load()), self._tp_error, busy=False)
+            self._tp_toast(done_text, undo=undo)
+            self._team_pay_load()
+
+        def err(e):
+            f.update(saving=False, error=str(e))
+
+        self._team_call(call, ok, err, busy=False)
+
+    # ── Команда: синхронизация между участниками (шаг «д») ───────────────────────
+    # Раз в TEAM_POLL_SEC программа спрашивает у сервера номер версии данных (GET /api/rev, ответ < 100 байт).
+    # Номер сменился — кто-то что-то изменил: открытая вкладка «Заказы»/«Оплаты» скачивает свежие данные.
+    # Плюс проверка сразу при возврате в окно программы. Без адреса сервера и входа запросов нет вовсе.
+    def _team_sync_tick(self):
+        try:
+            self._team_poll()
+        finally:
+            self.after(int(TEAM_POLL_SEC * 1000), self._team_sync_tick)
+
+    def _team_on_focus(self, _event=None):
+        if time.time() - self._team_last_poll >= TEAM_FOCUS_POLL_MIN_SEC:
+            self._team_poll()
+
+    def _team_poll(self):
+        if self._team_polling or not self._team.get("server_url") or not self._team_ready():
+            return
+        self._team_polling = True
+        self._team_last_poll = time.time()
+
+        def ok(rev):
+            self._team_polling = False
+            self._team_sync = {"ok": True, "at": time.time()}
+            self._team_rev = rev
+            self._team_refresh_stale()
+
+        def err(e):
+            self._team_polling = False
+            if e.code in ("network", "server", "tls", "unexpected", "redirect"):
+                self._team_sync = dict(self._team_sync or {}, ok=False)
+
+        self._team_call(lambda c: c.rev(), ok, err, busy=False)
+
+    def _team_refresh_stale(self):
+        """Скачать заново только то, что открыто и устарело (номер версии в сводке не совпал с сервером)."""
+        rev = self._team_rev
+        if rev is None:
+            return
+        if self._active_panel == "team_orders" and (self._team_snap or {}).get("rev") != rev:
+            self._team_orders_load()
+        if self._active_panel == "team_payments" and (self._team_pay_snap or {}).get("rev") != rev:
+            self._team_pay_load()
+
+    def _team_sync_note(self):
+        """Строка под шапкой, если связи нет: «Нет связи с сервером · данные на 14:32»."""
+        s = self._team_sync or {}
+        if s.get("ok") is False:
+            at = time.strftime("%H:%M", time.localtime(s["at"])) if s.get("at") else "—"
+            return f"Нет связи с сервером · данные на {at}. Проверь интернет и Tailscale."
+        return ""
+
+    # ── Настройки → Команда: адрес сервера ──
+    def _team_settings_card(self, scroll):
+        body = self._settings_card(
+            scroll, "Команда",
+            "Заказы и оплаты команды. Адрес сервера выдаёт админ; если его нет — оставь поле пустым.")
+        entry = ctk.CTkEntry(body, height=34, font=ctk.CTkFont(size=13), placeholder_text="team.example.com")
+        entry.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        entry.insert(0, self._team.get("server_url", ""))
+        self._fix_paste(entry)
+        msg = self.label(body, "", size=12, color=MUTED)
+        msg.grid(row=1, column=0, columnspan=2, sticky="w")
+
+        def save(_e=None):
+            try:
+                url = normalize_team_url(entry.get())
+            except ValueError as e:
+                msg.configure(text=str(e), text_color="#f87171")
+                return
+            if url != self._team.get("server_url", ""):
+                # Другой сервер — старая сессия к нему не относится.
+                self._team = {"server_url": url} if url else {}
+                self._team_users = None
+                self._team_snap = None
+                self._team_pay_snap = None
+                self._team_save()
+                self._rebuild_nav()
+            entry.delete(0, "end")
+            entry.insert(0, url)
+            msg.configure(text="✓ Сохранено. Раздел «Команда» — в меню слева." if url else "✓ Адрес убран.",
+                          text_color="#86efac")
+
+        entry.bind("<Return>", save)
+        self.button(body, "Сохранить", save, color=BTN, hover=BTN_HOVER, width=120).grid(
+            row=2, column=0, sticky="w", pady=(6, 0))
 
     def fetch_voice_id_by_name(self, name):
         for v in self.fetch_all_voices():
