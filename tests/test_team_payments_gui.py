@@ -1,6 +1,6 @@
 """Команда → «Оплаты» в окне: пустое состояние, новая оплата с новым сервисом, «Отменить», докупка по нажатию на сервис,
 «Сумма позже», «Отметить оплаченным» и его отмена, «История» с удалением «✕ → Удалить?» и отменой, месяцы стрелками,
-компактный вид. Только доллары. Настоящий team_server на 127.0.0.1 (временная база), внешняя сеть закрыта."""
+компактный вид. Доллары и евро (итоги отдельно по валютам). Настоящий team_server на 127.0.0.1 (временная база), внешняя сеть закрыта."""
 import json
 import os
 import shutil
@@ -127,7 +127,7 @@ def flow():
     check("2. месяц, «Потрачено за декабрь $0», «Пока нет оплат», пусто — «Начнём с сервисов»",
           "Потрачено за декабрь" in t and "$0" in t and "Пока нет оплат" in t and "Начнём с сервисов" in t
           and any(x in t for x in ("Декабрь",)), str(t[:14]))
-    check("3. валюты не выбираются — только $", not any("€" in x or "евро" in x for x in t))
+    check("3. пустой месяц — итог в долларах, без «€0»", not any("€" in x for x in t))
 
     # — новая оплата с новым сервисом —
     button("+").invoke()
@@ -255,6 +255,45 @@ def flow():
     button("Отменить", bottom()).invoke()
     yield lambda: len(server_pays()) == 3
     check("20. «Отменить» → запись вернулась", True)
+    yield idle_load
+    yield 0.3
+
+    # — оплата в евро —
+    button("+").invoke()
+    yield 0.3
+    check("20a. в форме переключатель «$ / €», по умолчанию $", button("$") is not None and button("€") is not None
+          and w._tp["form"]["currency"] == "USD")
+    button("ElevenLabs").invoke()
+    yield 0.2
+    amount_entry().insert(0, "10")
+    button("€").invoke()
+    yield 0.3
+    check("20b. после «€» введённая сумма не теряется", amount_entry().get() == "10" and w._tp["form"]["currency"] == "EUR")
+    button("Сохранить оплату", bottom()).invoke()
+    yield lambda: w._tp["form"] is None and len(server_pays()) == 4
+    yield idle_load
+    yield 0.4
+    t = texts()
+    eur_pay = next(p for p in server_pays() if p["currency"] == "EUR")
+    check("20c. оплата в евро: на сервере EUR 10, итог «$27.50 + €10», в истории «€10»",
+          eur_pay["amount"] == 10 and "$27.50 + €10" in t and "€10" in t, str(t[:20]))
+    button("+").invoke()
+    yield 0.3
+    check("20d. следующая новая оплата — сразу в евро (запомнилось)", w._tp["form"]["currency"] == "EUR")
+    w._tp_close_form()
+    yield 0.2
+    w._tp_open_edit(eur_pay)
+    yield 0.3
+    button("$").invoke()
+    yield 0.2
+    button("Сохранить изменения", bottom()).invoke()
+    yield lambda: w._tp["form"] is None and all(p["currency"] == "USD" for p in server_pays())
+    check("20e. правка: валюта меняется на $", True)
+    yield idle_load
+    admin.set_payment_deleted(eur_pay["id"], True)
+    w._panel_state_set("team_payments", currency="USD")
+    w._team_pay_load()
+    yield lambda: len(server_pays()) == 3
     yield idle_load
     yield 0.3
 

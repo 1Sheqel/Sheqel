@@ -74,5 +74,25 @@ check("16. ввод суммы: «19,99», «$1 200», пусто, «0», «abc�
       [P("19,99"), P("$1 200"), P(""), P("0"), P("abc")] == [19.99, 1200.0, None, "bad", "bad"])
 check("17. битые записи не роняют расчёт", app.team_payments_month({"payments": [None, {"id": "x"}]}, "2026-12", T)["spent"] == 0)
 
+# ── Евро ─────────────────────────────────────────────────────────────────────
+check("18. евро: «€15», «€1 234.50»; старые записи без валюты — доллары",
+      app.team_money(15, "EUR") == "€15" and app.team_money(1234.5, "EUR") == "€" + app.team_money(1234.5)[1:]
+      and app.team_cur({}) == "USD" and app.team_cur({"currency": "eur"}) == "EUR")
+eur = dict(snap, payments=snap["payments"] + [
+    dict(p("8", "Canva", 20, "2026-12-09", member="Anna", created=4), currency="EUR"),
+    dict(p("9", "Groq", 9.5, "2026-12-18", status="pending", member=""), currency="EUR"),
+    dict(p("10", "ElevenLabs", 3, "2026-12-06", kind="topup", member="Anna", created=5), currency="EUR")])
+me = app.team_payments_month(eur, "2026-12", T)
+check("19. итоги отдельно по валютам: потрачено «$67 + €23», ещё ≈ «$23 + €9.50»",
+      app.team_money_sum(me["spent_by"]) == "$67 + €23" and app.team_money_sum(me["approx_by"]) == "$23 + €9.50",
+      f'{me["spent_by"]} {me["approx_by"]}')
+re_ = {r["name"]: r for r in me["rows"]}
+LE = lambda n: app.team_service_line(re_[n], T, "декабрь")
+check("20. строки: ElevenLabs «$27 + €3», докупка «+$5 + €3»; Groq «≈ $10 + €9.50»",
+      LE("ElevenLabs")[2] == "$27 + €3" and LE("ElevenLabs")[4] == "+$5 + €3 докупка"
+      and LE("Groq")[2] == "≈ $10 + €9.50", f'{LE("ElevenLabs")} {LE("Groq")}')
+check("21. только евро — без «$0»", app.team_money_sum({"EUR": 20.0}) == "€20" and app.team_money_sum({}) == "$0")
+check("22. ввод суммы с «€»", P("€19,99") == 19.99)
+
 print(f"\nИтог: {sum(results)}/{len(results)}")
 sys.exit(0 if all(results) else 1)
