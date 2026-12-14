@@ -37,7 +37,7 @@ class LocalTeamServer:
         self.proc = None
 
     def __enter__(self):
-        env = dict(os.environ, TEAM_DB_PATH=self.db, PYTHONPATH=SERVER_DIR)
+        env = dict(os.environ, TEAM_DB_PATH=self.db, PYTHONPATH=SERVER_DIR, TEAM_FX_FAKE="1.1")   # курс € без сети
         # админ создаётся напрямую в базе (как create-admin, но без ввода пароля с клавиатуры)
         subprocess.run([SERVER_PY, "-c",
                         "import sys; from server import auth; from server.db import connect, migrate; "

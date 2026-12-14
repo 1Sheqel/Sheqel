@@ -78,21 +78,35 @@ check("17. битые записи не роняют расчёт", app.team_pay
 check("18. евро: «€15», «€1 234.50»; старые записи без валюты — доллары",
       app.team_money(15, "EUR") == "€15" and app.team_money(1234.5, "EUR") == "€" + app.team_money(1234.5)[1:]
       and app.team_cur({}) == "USD" and app.team_cur({"currency": "eur"}) == "EUR")
-eur = dict(snap, payments=snap["payments"] + [
-    dict(p("8", "Canva", 20, "2026-12-09", member="Anna", created=4), currency="EUR"),
-    dict(p("9", "Groq", 9.5, "2026-12-18", status="pending", member=""), currency="EUR"),
-    dict(p("10", "ElevenLabs", 3, "2026-12-06", kind="topup", member="Anna", created=5), currency="EUR")])
+def e(pay, usd=None, rate=None, manual=False, final=True):
+    return dict(pay, currency="EUR", amount_usd=usd, rate=rate, rate_manual=manual, rate_final=final)
+
+
+eur = dict(snap, eur_rate={"rate": 1.1, "date": "2026-12-11"}, payments=snap["payments"] + [
+    e(p("8", "Canva", 20, "2026-12-09", member="Anna", created=4), usd=21.65, rate=1.0827),
+    e(p("9", "Groq", 10, "2026-12-18", status="pending", member="")),
+    e(p("10", "ElevenLabs", 3, "2026-12-06", kind="topup", member="Anna", created=5), usd=3.3, rate=1.1, manual=True)])
 me = app.team_payments_month(eur, "2026-12", T)
-check("19. итоги отдельно по валютам: потрачено «$67 + €23», ещё ≈ «$23 + €9.50»",
-      app.team_money_sum(me["spent_by"]) == "$67 + €23" and app.team_money_sum(me["approx_by"]) == "$23 + €9.50",
-      f'{me["spent_by"]} {me["approx_by"]}')
+check("19. итог одной суммой в $: потрачено 67 + 21.65 + 3.30 = $91.95; ожидается 23 + €10×1.1 = $34",
+      me["spent"] == 91.95 and me["approx"] == 34 and not me["no_rate"], f'{me["spent"]} {me["approx"]}')
 re_ = {r["name"]: r for r in me["rows"]}
 LE = lambda n: app.team_service_line(re_[n], T, "декабрь")
-check("20. строки: ElevenLabs «$27 + €3», докупка «+$5 + €3»; Groq «≈ $10 + €9.50»",
-      LE("ElevenLabs")[2] == "$27 + €3" and LE("ElevenLabs")[4] == "+$5 + €3 докупка"
-      and LE("Groq")[2] == "≈ $10 + €9.50", f'{LE("ElevenLabs")} {LE("Groq")}')
-check("21. только евро — без «$0»", app.team_money_sum({"EUR": 20.0}) == "€20" and app.team_money_sum({}) == "$0")
-check("22. ввод суммы с «€»", P("€19,99") == 19.99)
+check("20. строки в $: ElevenLabs «$30.30», докупка «+$8.30»; Groq «≈ $21»",
+      LE("ElevenLabs")[2] == "$30.30" and LE("ElevenLabs")[4] == "+$8.30 докупка" and LE("Groq")[2] == "≈ $21",
+      f'{LE("ElevenLabs")} {LE("Groq")}')
+R = app.team_rate_line
+check("21. подписи курса: ЕЦБ / вручную / временный / нет курса / ожидаемая",
+      R(eur["payments"][-3]) == "= $21.65 · курс ЕЦБ 1.0827"
+      and R(eur["payments"][-1]) == "= $3.30 · курс вручную 1.1"
+      and R(e(p("x", "A", 5, T), usd=5.4, rate=1.08, final=False)) == "= $5.40 · курс ЕЦБ временный 1.08"
+      and R(e(p("y", "A", 5, T))) == "курс ЕЦБ ещё не получен"
+      and R(eur["payments"][-2], 1.1) == "≈ $11 по курсу ЕЦБ сейчас" and R(p("z", "A", 5, T)) == "")
+nr = app.team_payments_month(dict(eur, payments=[e(p("y", "A", 5, T))]), "2026-12", T)
+check("22. оплата в € без своего курса: в итоге примерно по последнему курсу, итог помечен «≈»",
+      nr["spent"] == 5.5 and nr["no_rate"] == 1 and R(e(p("y", "A", 5, T)), 1.1) == "≈ $5.50 · курс ЕЦБ ещё не получен")
+check("23. ввод суммы с «€»", P("€19,99") == 19.99)
+nr2 = app.team_payments_month(dict(snap, payments=[e(p("q", "A", 5, "2026-12-20", status="pending"))]), "2026-12", T)
+check("24. ожидаемая в € без известного курса — «без суммы», а не $0", nr2["unknown"] == 1 and nr2["approx"] == 0)
 
 print(f"\nИтог: {sum(results)}/{len(results)}")
 sys.exit(0 if all(results) else 1)

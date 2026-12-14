@@ -6337,20 +6337,29 @@ def team_money(amount, currency="USD"):
     return TEAM_CUR_SIGN.get(currency, "$") + text
 
 
-def team_sums(lst):
-    """Суммы по валютам: {'USD': 67.0, 'EUR': 20.0}; валюты без денег не попадают."""
-    out = {}
-    for p in lst:
-        if p.get("amount"):
-            c = team_cur(p)
-            out[c] = round(out.get(c, 0) + float(p["amount"]), 2)
-    return {c: out[c] for c, _ in TEAM_CURRENCIES if out.get(c)}
+def team_usd(p, eur_rate=None):
+    """Сумма записи в долларах для итогов. У евро — по курсу ЕЦБ на дату оплаты (сервер, amount_usd);
+    у ожидаемой или пока без курса — примерно по последнему курсу ЕЦБ. Нет суммы/курса — 0."""
+    if not p.get("amount"):
+        return 0.0
+    if team_cur(p) != "EUR":
+        return float(p["amount"])
+    if p.get("amount_usd") is not None and p.get("status") != "pending":
+        return float(p["amount_usd"])
+    return round(float(p["amount"]) * float(eur_rate or 0), 2)
 
 
-def team_money_sum(by):
-    """«$67 + €20», одна валюта — «€20», пусто — «$0»."""
-    parts = [team_money(v, c) for c, v in (by or {}).items() if v]
-    return " + ".join(parts) if parts else team_money(0)
+def team_rate_line(p, eur_rate=None):
+    """Подпись к записи в евро: «≈ $21.65 · курс ЕЦБ 1.0827», «курс вручную 1.1», «курс ещё не получен»."""
+    if team_cur(p) != "EUR" or not p.get("amount"):
+        return ""
+    if p.get("status") == "pending":
+        return f"≈ {team_money(team_usd(p, eur_rate))} по курсу ЕЦБ сейчас" if eur_rate else ""
+    if not p.get("rate"):
+        return (f"≈ {team_money(team_usd(p, eur_rate))} · " if eur_rate else "") + "курс ЕЦБ ещё не получен"
+    r = f"{float(p['rate']):.4f}".rstrip("0").rstrip(".")
+    kind = "курс вручную" if p.get("rate_manual") else "курс ЕЦБ" if p.get("rate_final") else "курс ЕЦБ временный"
+    return f"= {team_money(p.get('amount_usd'))} · {kind} {r}"
 
 
 def team_month_title(ym, this_ym):
@@ -6379,7 +6388,8 @@ def team_payments_month(snap, ym, today):
     paid = [p for p in pays if p.get("status") != "pending" and (p.get("date") or "")[:7] == ym]
     pend = [p for p in pays if p.get("status") == "pending" and ((p.get("date") or "")[:7] == ym or
                                                                  (ym == this_ym and (p.get("date") or "") < ym))]
-    amount = lambda lst: round(sum(float(p.get("amount") or 0) for p in lst), 2)
+    rate = ((snap.get("eur_rate") or {}).get("rate")) if isinstance(snap.get("eur_rate"), dict) else None
+    amount = lambda lst: round(sum(team_usd(p, rate) for p in lst), 2)    # всё в долларах
     services = {s["id"]: s for s in snap.get("services") or [] if isinstance(s, dict) and s.get("id")}
     ids = [i for i, s in services.items() if not s.get("archived")]
     for p in paid + pend:
@@ -6398,9 +6408,7 @@ def team_payments_month(snap, ym, today):
         rows.append({
             "id": sid, "name": name, "paid": sp, "pend": pp, "sum": amount(sp),
             "topup": amount([p for p in sp if p.get("kind") == "topup"]), "approx": amount(pp),
-            "sum_by": team_sums(sp), "topup_by": team_sums([p for p in sp if p.get("kind") == "topup"]),
-            "approx_by": team_sums(pp),
-            "unknown": any(p.get("amount") in (None, 0) for p in pp), "payers": payers,
+            "unknown": any(not team_usd(p, rate) for p in pp), "payers": payers,
             "due": min((p.get("date") or "" for p in pp), default=None),
             "last": max((p.get("date") or "" for p in sp), default=None),
         })
@@ -6416,8 +6424,8 @@ def team_payments_month(snap, ym, today):
     upcoming = sorted((p for p in pays if p.get("status") == "pending"), key=lambda p: p.get("date") or "")
     return {
         "paid": paid, "pend": pend, "spent": amount(paid), "approx": amount(pend),
-        "spent_by": team_sums(paid), "approx_by": team_sums(pend),
-        "unknown": sum(1 for p in pend if p.get("amount") in (None, 0)),
+        "eur_rate": rate, "no_rate": sum(1 for p in paid if team_cur(p) == "EUR" and p.get("amount_usd") is None),
+        "unknown": sum(1 for p in pend if not team_usd(p, rate)),
         "topups": sum(1 for p in paid if p.get("kind") == "topup"),
         "rows": rows, "days": days, "next": upcoming[0] if upcoming else None,
     }
@@ -6435,18 +6443,18 @@ def team_pending_label(due, today):
 def team_service_line(row, today, month_gen):
     """Подпись и правая часть строки сервиса: (sub, sub_warn, amount, amount_dim, tag, tag_warn)."""
     if row["pend"] and not row["paid"]:
-        right = "сумма ?" if row["unknown"] and not row["approx"] else f"≈ {team_money_sum(row['approx_by'])}"
+        right = "сумма ?" if row["unknown"] and not row["approx"] else f"≈ {team_money(row['approx'])}"
         return team_pending_label(row["due"], today), True, right, True, ("" if right == "сумма ?" else "примерно"), False
     if row["paid"]:
         n = len(row["paid"])
         sub = f"{n} {team_plural(n, 'оплата', 'оплаты', 'оплат')}" + (f" · {', '.join(row['payers'])}" if row["payers"] else "")
         if row["pend"]:
-            tag, warn = (f"ещё ≈ {team_money_sum(row['approx_by'])}" if row["approx"] else "ещё ?"), True
+            tag, warn = (f"ещё ≈ {team_money(row['approx'])}" if row["approx"] else "ещё ?"), True
         elif row["topup"]:
-            tag, warn = f"+{team_money_sum(row['topup_by'])} докупка", False
+            tag, warn = f"+{team_money(row['topup'])} докупка", False
         else:
             tag, warn = team_short_date(row["last"]), False
-        return sub, False, team_money_sum(row["sum_by"]), False, tag, warn
+        return sub, False, team_money(row["sum"]), False, tag, warn
     return f"нет оплат за {month_gen}", False, "—", True, "", False
 
 
@@ -10621,7 +10629,7 @@ class LipsyncTwoModeApp(_BaseApp):
             key = ("login", bool(self._team.get("token")))
         elif tp["form"] is not None:
             snap = self._team_pay_snap or {}
-            key = ("form", repr({k: v for k, v in tp["form"].items() if k not in ("amount", "note", "new_service")}),
+            key = ("form", repr({k: v for k, v in tp["form"].items() if k not in ("amount", "note", "new_service", "rate")}),
                    repr(snap.get("services")), repr(snap.get("members")))
         elif self._team_pay_snap is None:
             key = ("loading", tp["error"], tp["loading"])
@@ -10730,7 +10738,7 @@ class LipsyncTwoModeApp(_BaseApp):
         texts = ctk.CTkFrame(row, fg_color="transparent")
         texts.pack(side="left")
         self.label(texts, f"Потрачено за {month_gen}", size=13, color="#E4E9FF").pack(anchor="w")
-        self.label(texts, team_money_sum(md["spent_by"]), size=36 if len(md["spent_by"]) < 2 else 28, weight="bold", color="white").pack(anchor="w")
+        self.label(texts, ("≈ " if md["no_rate"] else "") + team_money(md["spent"]), size=36, weight="bold", color="white").pack(anchor="w")
         if md["topups"]:
             ctk.CTkLabel(row, text=f"{md['topups']} {team_plural(md['topups'], 'докупка', 'докупки', 'докупок')}",
                          fg_color="#6F84F7", text_color="white", corner_radius=12, height=28,
@@ -10740,7 +10748,7 @@ class LipsyncTwoModeApp(_BaseApp):
         foot = ctk.CTkFrame(inner, fg_color="transparent")
         foot.pack(fill="x")
         if md["paid"] or md["pend"]:
-            left = ("Всё оплачено" if not md["pend"] else f"Ещё к оплате ≈ {team_money_sum(md['approx_by'])}" if md["approx"]
+            left = ("Всё оплачено" if not md["pend"] else f"Ещё к оплате ≈ {team_money(md['approx'])}" if md["approx"]
                     else "Ещё к оплате: сумма ?")      # не «≈ $0», когда все ожидаемые без суммы
         else:
             left = "Пока нет оплат"
@@ -10805,11 +10813,12 @@ class LipsyncTwoModeApp(_BaseApp):
                 svc = p.get("service_name") or "Сервис удалён"
                 if pending:
                     title = f"Ожидается — {svc}"
-                    sub = " · ".join(x for x in ("срок оплаты", p.get("member_name"), p.get("note")) if x)
+                    sub = " · ".join(x for x in ("срок оплаты", p.get("member_name"),
+                                                 team_rate_line(p, md.get("eur_rate")), p.get("note")) if x)
                     amount = f"≈ {team_money(p['amount'], team_cur(p))}" if p.get("amount") else "сумма ?"
                 else:
                     title = f"{'Докупка' if p.get('kind') == 'topup' else 'Оплата'} — {svc}"
-                    sub = " · ".join(x for x in (p.get("member_name"), p.get("note")) if x)
+                    sub = " · ".join(x for x in (p.get("member_name"), team_rate_line(p, md.get("eur_rate")), p.get("note")) if x)
                     amount = team_money(p.get("amount"), team_cur(p))
                 line = ctk.CTkFrame(box, fg_color="transparent")
                 line.pack(fill="x", padx=14, pady=6)
@@ -10842,14 +10851,14 @@ class LipsyncTwoModeApp(_BaseApp):
         left = ctk.CTkFrame(row, fg_color=TEAM_ACCENT, corner_radius=20)
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
         self.label(left, f"Потрачено за {month_gen}", size=12, color="#E4E9FF").pack(anchor="w", padx=14, pady=(12, 0))
-        self.label(left, team_money_sum(md["spent_by"]), size=28 if len(md["spent_by"]) < 2 else 22, weight="bold", color="white").pack(anchor="w", padx=14)
+        self.label(left, ("≈ " if md["no_rate"] else "") + team_money(md["spent"]), size=28, weight="bold", color="white").pack(anchor="w", padx=14)
         inner = ctk.CTkFrame(left, fg_color="transparent")
         inner.pack(fill="x", padx=14)
         self._tp_bar(inner, [(md["spent"], "#FFFFFF"), (md["approx"], "#9FB0FA")], height=6)
         if not md["pend"]:
             tail = "всё оплачено"
         elif md["approx"]:
-            tail = f"ещё ≈ {team_money_sum(md['approx_by'])}" + (f" + {md['unknown']} без суммы" if md["unknown"] else "")
+            tail = f"ещё ≈ {team_money(md['approx'])}" + (f" + {md['unknown']} без суммы" if md["unknown"] else "")
         else:
             tail = f"ещё {md['unknown']} без суммы"
         if md["topups"]:
@@ -10965,7 +10974,7 @@ class LipsyncTwoModeApp(_BaseApp):
         today = (self._team_pay_snap or {}).get("today") or time.strftime("%Y-%m-%d")
         cur = self._tp_pref("currency", "USD")
         self._tp["form"] = {"type": "new", "kind": kind, "service_id": service_id, "member_id": (self._team_user() or {}).get("id"),
-                            "date": today, "amount": "", "note": "", "currency": cur if cur in TEAM_CUR_SIGN else "USD", "adding_service": False, "new_service": "",
+                            "date": today, "amount": "", "note": "", "currency": cur if cur in TEAM_CUR_SIGN else "USD", "rate": "", "adding_service": False, "new_service": "",
                             "error": None, "saving": False}
         self._tp["confirm"] = None
         self._team_rerender()
@@ -10975,7 +10984,7 @@ class LipsyncTwoModeApp(_BaseApp):
         self._tp["form"] = {"type": "mark", "payment": pay, "service_id": pay.get("service_id"),
                             "member_id": pay.get("member_id") or (self._team_user() or {}).get("id"), "date": today,
                             "amount": (f"{pay['amount']:g}" if pay.get("amount") else ""), "note": "",
-                            "currency": team_cur(pay), "error": None, "saving": False}
+                            "currency": team_cur(pay), "rate": "", "error": None, "saving": False}
         self._team_rerender()
 
     def _tp_open_edit(self, pay):
@@ -10983,7 +10992,8 @@ class LipsyncTwoModeApp(_BaseApp):
         self._tp["form"] = {"type": "edit", "payment": pay, "kind": pay.get("kind") or "new",
                             "service_id": pay.get("service_id"), "member_id": pay.get("member_id"),
                             "date": pay.get("date"), "amount": (f"{pay['amount']:g}" if pay.get("amount") else ""),
-                            "currency": team_cur(pay), "note": pay.get("note") or "", "adding_service": False, "new_service": "",
+                            "currency": team_cur(pay), "note": pay.get("note") or "",
+                            "rate": (f"{pay['rate']:g}" if pay.get("rate_manual") and pay.get("rate") else ""), "adding_service": False, "new_service": "",
                             "error": None, "saving": False}
         self._tp["confirm"] = None
         self._team_rerender()
@@ -10994,7 +11004,7 @@ class LipsyncTwoModeApp(_BaseApp):
 
     def _tp_form_set(self, **fields):
         f = self._tp["form"]
-        for key, entry_key in (("amount", "amount_entry"), ("note", "note_entry")):   # не терять вставленное мышью
+        for key, entry_key in (("amount", "amount_entry"), ("note", "note_entry"), ("rate", "rate_entry")):   # не терять вставленное мышью
             e = self._tp.get(entry_key)
             if e is not None and e.winfo_exists():
                 f[key] = e.get()
@@ -11063,6 +11073,24 @@ class LipsyncTwoModeApp(_BaseApp):
         self._fix_paste(amt)
         amt.bind("<KeyRelease>", lambda ev: f.update(amount=amt.get()))
         self._tp["amount_entry"] = amt
+        self._tp["rate_entry"] = None
+        if cur == "EUR":
+            eur = (snap.get("eur_rate") or {}) if isinstance(snap.get("eur_rate"), dict) else {}
+            hint = ("Пересчёт в $ — по курсу ЕЦБ на дату оплаты" if not later else
+                    "Пока ожидается — в итогах примерно по курсу ЕЦБ") + \
+                   (f" (последний: {eur['rate']:g} на {team_short_date(eur['date'])})" if eur.get("rate") else "")
+            h = self.label(box, hint, size=12, color=MUTED)
+            h.configure(wraplength=480)
+            h.pack(anchor="w", pady=(6, 0))
+            if not later:
+                rbox = self._to_field(scroll, "Курс $ за 1 € · пусто — курс ЕЦБ, или свой, как в банке")
+                rate_e = ctk.CTkEntry(rbox, height=40, font=ctk.CTkFont(size=14), placeholder_text="курс ЕЦБ")
+                rate_e.pack(fill="x")
+                if f.get("rate"):
+                    rate_e.insert(0, f["rate"])
+                self._fix_paste(rate_e)
+                rate_e.bind("<KeyRelease>", lambda ev: f.update(rate=rate_e.get()))
+                self._tp["rate_entry"] = rate_e
 
         if f["type"] in ("new", "edit"):
             box = self._to_field(scroll, "Сервис")
@@ -11145,7 +11173,7 @@ class LipsyncTwoModeApp(_BaseApp):
         tp, f = self._tp, self._tp["form"]
         if f["saving"]:
             return
-        for key, entry_key in (("amount", "amount_entry"), ("note", "note_entry")):
+        for key, entry_key in (("amount", "amount_entry"), ("note", "note_entry"), ("rate", "rate_entry")):
             e = tp.get(entry_key)
             if e is not None and e.winfo_exists():
                 f[key] = e.get()
@@ -11153,6 +11181,9 @@ class LipsyncTwoModeApp(_BaseApp):
         later = f["type"] == "new" and f["kind"] == "later"
         if amount == "bad":
             return self._tp_form_set(error="Сумма — число больше нуля, например 19.99.")
+        rate = self._tp_parse_amount(f.get("rate")) if f["currency"] == "EUR" and not later else None
+        if rate == "bad" or (rate is not None and rate > 100):
+            return self._tp_form_set(error="Курс — число больше нуля, например 1.08. Пусто — курс ЕЦБ.")
         if f["type"] in ("new", "edit") and not f["service_id"]:
             return self._tp_form_set(error="Выбери сервис или добавь новый.")
         if not later and amount is None:
@@ -11163,19 +11194,23 @@ class LipsyncTwoModeApp(_BaseApp):
         if f["type"] == "mark":
             p = f["payment"]
             before = {"status": "pending", "amount": p.get("amount"), "date": p.get("date"), "member_id": p.get("member_id"),
-                      "currency": team_cur(p)}
+                      "currency": team_cur(p), **({"rate": None} if rate is not None else {})}
             call = lambda c: c.update_payment(p["id"], status="paid", amount=amount, date=f["date"],
-                                              member_id=f["member_id"], currency=f["currency"])
+                                              member_id=f["member_id"], currency=f["currency"],
+                                              **({"rate": rate} if rate is not None else {}))
             undo_call = lambda c: c.update_payment(p["id"], **before)
             done_text = f"{p.get('service_name') or 'Оплата'}: оплачено {team_money(amount, f['currency'])}"
             undo_text = "Снова ожидается"
         elif f["type"] == "edit":
             p = f["payment"]
             now_vals = dict(amount=amount, currency=f["currency"], kind=f["kind"], service_id=f["service_id"],
-                            member_id=f["member_id"], date=f["date"], note=f["note"].strip())
+                            member_id=f["member_id"], date=f["date"], note=f["note"].strip(), rate=rate)
             was = dict(amount=p.get("amount"), currency=team_cur(p), kind=p.get("kind") or "new", service_id=p.get("service_id"),
+                       rate=(p.get("rate") if p.get("rate_manual") else None),
                        member_id=p.get("member_id"), date=p.get("date"), note=(p.get("note") or "").strip())
             changed = {k: v for k, v in now_vals.items() if v != was[k]}
+            if f["currency"] != "EUR":
+                changed.pop("rate", None)               # у долларов курса нет — сервер сам его уберёт
             if not changed:
                 tp["form"] = None
                 return self._tp_toast("Без изменений")
@@ -11189,6 +11224,8 @@ class LipsyncTwoModeApp(_BaseApp):
                           status="pending" if later else "paid", note=f["note"].strip(), service_id=f["service_id"])
             if f["member_id"]:
                 fields["member_id"] = f["member_id"]
+            if rate is not None:
+                fields["rate"] = rate
             call = lambda c: c.create_payment(**fields)
             undo_call, undo_text = None, None
             done_text = {"later": "Добавлено в ожидаемые", "topup": "Докупка сохранена"}.get(f["kind"], "Оплата сохранена")

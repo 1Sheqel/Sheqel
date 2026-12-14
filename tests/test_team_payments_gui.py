@@ -1,6 +1,6 @@
 """Команда → «Оплаты» в окне: пустое состояние, новая оплата с новым сервисом, «Отменить», докупка по нажатию на сервис,
 «Сумма позже», «Отметить оплаченным» и его отмена, «История» с удалением «✕ → Удалить?» и отменой, месяцы стрелками,
-компактный вид. Доллары и евро (итоги отдельно по валютам). Настоящий team_server на 127.0.0.1 (временная база), внешняя сеть закрыта."""
+компактный вид. Доллары и евро (евро — по курсу ЕЦБ, итоги в долларах). Настоящий team_server на 127.0.0.1 (временная база), внешняя сеть закрыта."""
 import json
 import os
 import shutil
@@ -275,8 +275,21 @@ def flow():
     yield 0.4
     t = texts()
     eur_pay = next(p for p in server_pays() if p["currency"] == "EUR")
-    check("20c. оплата в евро: на сервере EUR 10, итог «$27.50 + €10», в истории «€10»",
-          eur_pay["amount"] == 10 and "$27.50 + €10" in t and "€10" in t, str(t[:20]))
+    check("20c. оплата в евро: на сервере EUR 10 по курсу ЕЦБ 1.1, итог одной суммой $38.50, в истории «€10 · = $11»",
+          eur_pay["amount"] == 10 and eur_pay["rate"] == 1.1 and "$38.50" in t and "€10" in t
+          and any("= $11 · курс ЕЦБ 1.1" in x for x in t), str(t[:20]))
+    w._tp_open_edit(eur_pay)
+    yield 0.3
+    re_ = next(x for x in entries() if x.cget("placeholder_text") == "курс ЕЦБ")
+    re_.insert(0, "1,2")
+    button("Сохранить изменения", bottom()).invoke()
+    yield lambda: w._tp["form"] is None and any(p.get("rate_manual") for p in server_pays())
+    yield idle_load
+    yield 0.4
+    t = texts()
+    check("20c2. свой курс (как в банке) 1.2 → €10 = $12, итог $39.50", "$39.50" in t
+          and any("= $12 · курс вручную 1.2" in x for x in t), str(t[:20]))
+    eur_pay = next(p for p in server_pays() if p["currency"] == "EUR")
     button("+").invoke()
     yield 0.3
     check("20d. следующая новая оплата — сразу в евро (запомнилось)", w._tp["form"]["currency"] == "EUR")
